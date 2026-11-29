@@ -109,6 +109,18 @@ def linked_pulls(run):
             if pr.get("url") == f"https://api.github.com/repos/{BASE}/pulls/{pr['number']}"]
 
 
+def status_at_head(api, head, event_id):
+    pulls = api.list(f"commits/{head}/pulls?per_page=100")
+    eligible = [p for p in pulls if destination(p) and p["head"]["sha"] == head]
+    if len(eligible) != 1:
+        return None
+    pr = api.get(f"pulls/{eligible[0]['number']}")
+    ticket = destination(pr)
+    if not ticket or ticket["head"] != head:
+        return None
+    return pr, ticket, {"kind": "status", "id": event_id}
+
+
 def identify(api, run):
     if (api.repo != BASE or (run.get("repository") or {}).get("full_name") != BASE
             or run["status"] != "completed"):
@@ -116,9 +128,15 @@ def identify(api, run):
     # For non-push events GitHub can append @refs/... to the path.
     path = run["path"].split("@", 1)[0]
     if path == RELAY:
-        if (run["conclusion"] != "success" or run["event"] not in REVIEWS | {"check_run", "pull_request", "pull_request_target"}
+        if (run["conclusion"] != "success"
+                or run["event"] not in REVIEWS | {"check_run", "status", "pull_request", "pull_request_target"}
                 or run["workflow_id"] != api.get("actions/workflows/pr-event-signal.yml")["id"]):
             return None
+        if run["event"] == "status":
+            match = re.fullmatch(r"Commit status ([0-9a-f]{40}) (success|failure|error)", run["display_title"])
+            if not match:
+                return None
+            return status_at_head(api, match[1], f"commit-status-{run['id']}")
         match = re.fullmatch(r"PR event (\d+) (\d+)", run["display_title"])
         if not match:
             return None
@@ -146,16 +164,7 @@ def identify(api, run):
             if (not object_id or number or check["id"] != object_id or check["status"] != "completed"
                     or check["app"]["slug"] == "github-actions"):
                 return None
-            head = check["head_sha"]
-            pulls = api.list(f"commits/{head}/pulls?per_page=100")
-            eligible = [p for p in pulls if destination(p) and p["head"]["sha"] == head]
-            if len(eligible) != 1:
-                return None
-            pr = api.get(f"pulls/{eligible[0]['number']}")
-            ticket = destination(pr)
-            if not ticket or ticket["head"] != head:
-                return None
-            return pr, ticket, {"kind": "status", "id": f"check-{object_id}"}
+            return status_at_head(api, check["head_sha"], f"check-{object_id}")
         if not number or not object_id:
             return None
         pr = api.get(f"pulls/{number}")
