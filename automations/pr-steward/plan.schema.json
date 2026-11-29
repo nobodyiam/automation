@@ -41,16 +41,12 @@
           "after"
         ]
       }
-    },
-    "pilot_eligible": {
-      "type": "boolean"
     }
   },
   "required": [
     "action",
     "text",
     "subject",
-    "edits",
-    "pilot_eligible"
+    "edits"
   ]
 }

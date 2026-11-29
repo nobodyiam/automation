@@ -29,23 +29,24 @@ from unittest.mock import Mock, patch
 
 with patch.dict(os.environ, {"GITHUB_REPOSITORY": "contributor/automation", "SOURCE_REPOSITORY": "apolloconfig/apollo"}):
     import events
-from events import AUTHOR, BASE, CONTROLLER, FORK, LABEL
-from github_io import push_fork
+from events import AUTHOR, BASE, CONTROLLER, FORK
+from github_io import InvalidReplacement, UnpublishableEdit, edit_files, fetch_evidence, push_fork
 import project
 import review
 import steward
 
 
 HEAD = "a" * 40
+BASE_SHA = "c" * 40
 WRITER = "fixture-steward[bot]"
 
 
 def pull():
     return {"number": 7, "state": "open", "draft": False, "user": {"login": AUTHOR},
-            "base": {"ref": "master", "repo": {"full_name": BASE}},
+            "base": {"sha": BASE_SHA, "ref": "master", "repo": {"full_name": BASE}},
             "head": {"ref": "docs/guide", "sha": HEAD,
                      "repo": {"full_name": FORK, "private": False, "default_branch": "master"}},
-            "changed_files": 1, "additions": 1, "deletions": 1, "labels": [{"name": LABEL}],
+            "changed_files": 1, "additions": 1, "deletions": 1, "labels": [],
             "title": "Document the default", "body": "Explain the value."}
 
 
@@ -71,7 +72,6 @@ class GitHubFixture:
     def __init__(self):
         self.pr = pull()
         self.item = inline()
-        self.files = [{"filename": "docs/guide.md", "sha": "b" * 40, "patch": "@@... +three", "status": "modified"}]
         self.threads = [{"isResolved": False, "isOutdated": False, "path": "docs/guide.md",
                          "first": {"nodes": [{"databaseId": 21, "body": "Which value?",
                                               "author": {"login": "coderabbitai"}}]}, "last": {"nodes": []}}]
@@ -79,11 +79,11 @@ class GitHubFixture:
         self.review_comments = [self.item]
         self.writes = []
         self.pr_commits = []
-        self.members = []
         self.reviews = []
 
     def get(self, path):
-        values = {"actions/workflows/pr-event-signal.yml": {"id": 123},
+        values = {f"compare/{BASE_SHA}...{HEAD}?per_page=1": {"merge_base_commit": {"sha": BASE_SHA}},
+                  "actions/workflows/pr-event-signal.yml": {"id": 123},
                   "actions/workflows/build.yml": {"id": 42}, "pulls/7": self.pr,
                   "pulls/comments/21": self.item, "issues/comments/21": self.item,
                   "pulls/7/reviews/21": self.item}
@@ -92,23 +92,15 @@ class GitHubFixture:
     def list(self, path):
         if path.startswith("pulls?state=open"):
             return [self.pr]
-        if path.startswith("issues?state=all"):
-            return self.members
-        return {"pulls/7/files": self.files, "issues/7/comments": self.issue_comments,
+        return {"issues/7/comments": self.issue_comments,
                 "pulls/7/comments": self.review_comments, "pulls/7/commits": self.pr_commits,
                 "pulls/7/reviews": self.reviews}[path.split("?")[0]]
 
     def graphql(self, query, **kwargs):
         return {"repository": {"pullRequest": {"headRefOid": self.pr["head"]["sha"],
-                "mergeable": "MERGEABLE", "reviewDecision": "REVIEW_REQUIRED",
+                "mergeable": "MERGEABLE", "isDraft": self.pr["draft"], "reviewDecision": "REVIEW_REQUIRED",
                 "baseRef": {"branchProtectionRule": {"requiredStatusCheckContexts": []}},
                 "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": self.threads}}}}
-
-    def blob(self, repo, oid):
-        return "The default is three.\n"
-
-    def request(self, path):
-        return {"tree": [{"path": "docs/guide.md", "mode": "100644", "type": "blob", "sha": "b" * 40}]}
 
     def post(self, path, data):
         self.writes.append((path, data))
@@ -191,6 +183,8 @@ class Events(unittest.TestCase):
         event = events.identify(self.api, dict(signal(), event="issue_comment"))[2]
         self.assertEqual(event["kind"], "issue_comment")
         self.api.item["state"] = "APPROVED"
+        self.assertEqual("pull_request_review", events.identify(self.api, dict(signal(), event="pull_request_review"))[2]["kind"])
+        self.api.item["body"] = ""
         self.assertEqual("status", events.identify(self.api, dict(signal(), event="pull_request_review"))[2]["kind"])
         different_actor = dict(signal(), event="pull_request_review", actor={"id": 999})
         self.assertIsNone(events.identify(self.api, different_actor))
@@ -205,10 +199,12 @@ class Events(unittest.TestCase):
                        dict(pull_requests=[{"number": 8, "url": f"https://api.github.com/repos/{BASE}/pulls/8"}])]:
             self.assertIsNone(events.identify(self.api, dict(signal(), **change)))
         pr = self.api.pr
-        for name in ["master", "release/2.5", "gh-pages"]:
-            pr["head"]["ref"] = name
-            self.assertIsNone(events.destination(pr))
-        pr["head"]["ref"] = "docs/guide"
+        pr["user"]["login"] = "another-author"
+        self.assertIsNone(events.destination(pr))
+        pr["user"]["login"] = AUTHOR
+        pr["base"]["repo"]["full_name"] = "another/upstream"
+        self.assertIsNone(events.destination(pr))
+        pr["base"]["repo"]["full_name"] = BASE
         pr["head"]["repo"]["full_name"] = "other/apollo"
         self.assertIsNone(events.destination(pr))
         pr["head"]["repo"]["full_name"] = BASE
@@ -225,22 +221,13 @@ class Events(unittest.TestCase):
         for change in [dict(head_sha="c" * 40), dict(head_branch="stale"), dict(head_repository={"full_name": BASE})]:
             self.assertIsNone(events.identify(self.api, dict(run, **change)))
 
-    def test_no_echoes_and_ineligible_or_full_pilot(self):
-        self.api.item["user"]["login"] = "github-actions[bot]"
-        self.assertIsNotNone(events.identify(self.api, signal()))
+    def test_inline_reviews_accept_other_bots_without_echoing_our_receipts(self):
+        self.api.item["user"]["login"] = "another-reviewer[bot]"
+        self.api.item["author_association"] = "NONE"
+        self.assertTrue(review.trusted_reviewer(events.identify(self.api, signal())[2]))
         self.api.item["user"]["login"] = WRITER
         self.api.item["body"] += "\n\n" + review.marker("the-steward-reply")
         self.assertIsNone(events.identify(self.api, signal()))
-        self.api.pr["labels"] = []
-        self.api.members = [{"pull_request": {}, "state": "closed"}] * 5
-        self.assertFalse(events.admitted(self.api, self.api.pr))
-        self.api.pr["labels"] = [{"name": LABEL}]
-        self.assertTrue(events.admitted(self.api, self.api.pr))
-        for name in [".github/workflows/build.yml", "docs/../README.md", "scripts/sql/example.sql",
-                     "apollo-portal/src/main/java/PermissionService.java", "docs/.private/test.md"]:
-            self.assertFalse(events.allowed_path(name))
-        self.api.files[0]["status"] = "renamed"
-        self.assertEqual([], events.pilot_files(self.api, self.api.pr))
 
     def test_external_check_wakes_only_the_current_head(self):
         run = dict(signal(), event="check_run", display_title="PR event 0 81")
@@ -269,7 +256,7 @@ class Handling(unittest.TestCase):
         steward.prepare(self.api, signal(), final, self.folder)
 
     def publish(self, action, text="", edits=None, subject="", final=False):
-        steward.save(self.folder / "plan.json", dict(action=action, pilot_eligible=True, text=text, edits=edits or [], subject=subject))
+        steward.save(self.folder / "plan.json", dict(action=action, text=text, edits=edits or [], subject=subject))
         steward.publish(self.api, signal(), final, 0, self.folder)
 
     def test_dispatch_binds_the_payload_to_the_configured_repositories_and_default_branch(self):
@@ -312,7 +299,7 @@ class Handling(unittest.TestCase):
 
     def test_factual_reply_once_in_original_thread_and_skip_is_silent(self):
         self.prepare()
-        self.assertIn("Which value is used?", (self.folder / "prompt.md").read_text())
+        self.assertIn("Which value is used?", (self.folder / "review.json").read_text())
         self.publish("skip")
         self.assertFalse(any(p.startswith(("issues/", "pulls/")) for p, _ in self.api.writes))
         self.publish("reply", "The guide uses three.")
@@ -326,9 +313,10 @@ class Handling(unittest.TestCase):
         with patch("steward.push_fork") as push:
             self.publish("fix", subject="docs: correct the default",
                          edits=[{"path": "docs/guide.md", "before": "three", "after": "four"}])
-        _, ticket, contents, message, _ = push.call_args.args
+        _, ticket, merge_base, edits, message, _ = push.call_args.args
         self.assertEqual((FORK, HEAD, "docs/guide"), (ticket["repo"], ticket["head"], ticket["ref"]))
-        self.assertEqual({"docs/guide.md": "The default is four.\n"}, contents)
+        self.assertEqual(BASE_SHA, merge_base)
+        self.assertEqual([{"path": "docs/guide.md", "before": "three", "after": "four"}], edits)
         self.assertIn("Steward-feedback: thread-21", message)
         self.assertFalse(self.api.writes)
         self.api.pr_commits.append({"commit": {"message": message}})
@@ -380,28 +368,54 @@ class Handling(unittest.TestCase):
         self.assertFalse(review.review_in_progress("b" * 40, self.api.issue_comments))
 
     def test_refuses_out_of_scope_ambiguous_and_noop_edits(self):
-        files = {"README.md": {"text": "a a"}}
+        files = {"README.md": "a a"}
         for path, old, new in [("README.md", "a", "b"), ("README.md", "", "x"),
                                (".github/workflows/a.yml", "a", "b"), ("README.md", "a a", "a a")]:
             with self.assertRaises(ValueError):
-                review.edit_files({"edits": [{"path": path, "before": old, "after": new}]}, files)
+                edit_files([{"path": path, "before": old, "after": new}], files)
 
-    def test_high_risk_candidate_does_not_consume_a_pilot_slot(self):
-        self.api.pr["labels"] = []
-        self.prepare()
-        plan = dict(steward.simple("decision"), pilot_eligible=False)
-        steward.save(self.folder / "plan.json", plan)
-        steward.publish(self.api, signal(), False, 0, self.folder)
+    def test_unlabeled_large_draft_on_maintenance_branch_assesses_feedback(self):
+        self.api.pr.update(changed_files=4200, additions=30000, deletions=1000, draft=True)
+        self.api.pr["base"]["ref"] = "release/2.x"
+        self.api.pr["head"]["ref"] = "release/修复"
+        self.api.item["path"] = ".github/workflows/build.yml"
+        run = dict(signal(), head_branch=self.api.pr["head"]["ref"])
+        steward.prepare(self.api, run, False, self.folder)
+        evidence = steward.read(self.folder / "review.json")
+        self.assertEqual(".github/workflows/build.yml", evidence["feedback"]["path"])
+        self.assertEqual((BASE_SHA, HEAD), (evidence["merge_base"], evidence["head"]))
+        self.assertIn("model=true", (self.folder / "output").read_text())
         self.assertEqual([], self.api.writes)
+        (self.folder / "output").write_text("")
+        steward.prepare(self.api, run, True, self.folder)
+        self.assertEqual("", (self.folder / "output").read_text())
 
-    def test_scope_handoff_posts_once_across_repeated_signals(self):
-        self.api.pr["changed_files"] = 9
-        self.api.threads = []
-        for _ in range(3):
-            self.prepare(final=True)
-            steward.publish(self.api, signal(), True, 0, self.folder)
-        self.assertEqual(1, len(self.api.issue_comments))
-        self.assertIn("outside the low-risk pilot", self.api.issue_comments[0]["body"])
+    def test_unpublishable_fix_gets_a_single_maintainer_ping(self):
+        for primary in (True, False):
+            with self.subTest(primary=primary):
+                self.api = GitHubFixture()
+                if primary:
+                    self.api.pr["head"]["repo"]["default_branch"] = signal()["head_branch"]
+                self.prepare()
+                with patch("steward.push_fork", side_effect=UnpublishableEdit("Which occurrence should change?")) as push:
+                    self.publish("fix", subject="fix: correct default")
+                    self.prepare()
+                    self.assertEqual("skip", steward.read(self.folder / "plan.json")["action"])
+                    self.assertEqual(not primary, push.called)
+                self.assertEqual(["issues/7/comments"], [path for path, _ in self.api.writes])
+                self.assertIn(f"@{AUTHOR}", self.api.issue_comments[0]["body"])
+                self.assertIn("primary branch" if primary else "Which occurrence", self.api.issue_comments[0]["body"])
+
+    def test_nonmatching_proposal_reassesses_before_pinging(self):
+        self.prepare()
+        with patch("steward.push_fork", side_effect=InvalidReplacement("Which occurrence should change?")):
+            self.publish("fix", subject="fix: correct default")
+            self.assertFalse(self.api.writes)
+            self.assertEqual("1", self.receiver.writes[0][1]["inputs"]["attempt"])
+            steward.prepare(self.api, signal(), False, self.folder, attempt=1)
+            self.assertIn("reassessment", steward.read(self.folder / "review.json"))
+            steward.publish(self.api, signal(), False, 1, self.folder)
+            self.assertIn(f"@{AUTHOR} Which occurrence", self.api.issue_comments[0]["body"])
 
     def test_editing_an_earlier_answer_reopens_assessment(self):
         for is_inline in (False, True):
@@ -426,8 +440,8 @@ class Handling(unittest.TestCase):
     def test_ci_fix_rechecks_discussion_when_a_new_thread_arrives(self):
         event = {"kind": "ci", "id": "ci-15-1", "workflow": "build", "run": 15, "attempt": 1}
         pr = self.api.pr
-        current = (pr, events.destination(pr), event, self.api.files)
-        with patch("steward.snapshot", return_value=current), patch("steward.ci_evidence", return_value=[]), \
+        current = (pr, events.destination(pr), event)
+        with patch("steward.identify", return_value=current), patch("steward.ci_evidence", return_value=[]), \
              patch("steward.push_fork") as push:
             self.prepare()
             self.api.threads = [dict(self.api.threads[0], path="docs/other.md")]
@@ -444,7 +458,7 @@ class Handling(unittest.TestCase):
                                         "body": "Which clients should receive this change?", "id": 88})
         with patch("steward.ready_checks", return_value=True):
             self.prepare(final=True)
-            self.assertIn("Which clients", (self.folder / "prompt.md").read_text())
+            self.assertIn("Which clients", (self.folder / "review.json").read_text())
             self.publish("decision", "Which clients should receive the change?", final=True)
             (self.folder / "output").write_text("")
             self.prepare(final=True)
@@ -453,9 +467,9 @@ class Handling(unittest.TestCase):
                       "created_at": "2026-11-29T04:00:00Z", "body": "Only the existing clients."}
             for channel in (self.api.issue_comments, self.api.review_comments):
                 channel.append(dict(answer, in_reply_to_id=21) if channel is self.api.review_comments else answer)
-                (self.folder / "prompt.md").unlink(missing_ok=True)
+                (self.folder / "review.json").unlink(missing_ok=True)
                 self.prepare(final=True)
-                self.assertIn("Only the existing clients", (self.folder / "prompt.md").read_text())
+                self.assertIn("Only the existing clients", (self.folder / "review.json").read_text())
                 channel.pop()
 
     def test_ci_retries_only_the_failed_jobs_of_the_first_attempt(self):
@@ -463,13 +477,13 @@ class Handling(unittest.TestCase):
         event = {"kind": "ci", "id": "ci-15-1", "workflow": "build", "run": 15, "attempt": 1, "url": "url"}
         ticket = events.destination(pr)
         steward.save(self.folder / "ticket.json", dict(ticket, event=event["id"], final=False))
-        with patch("steward.snapshot", return_value=(pr, ticket, event, self.api.files)), \
+        with patch("steward.identify", return_value=(pr, ticket, event)), \
              patch.object(self.api, "get", return_value={"run_attempt": 1}):
             self.publish("retry")
         self.assertEqual([("actions/runs/15/rerun-failed-jobs", {})], self.api.writes)
         event.update(id="ci-15-2", attempt=2)
         steward.save(self.folder / "ticket.json", dict(ticket, event=event["id"], final=False))
-        with patch("steward.snapshot", return_value=(pr, ticket, event, self.api.files)), \
+        with patch("steward.identify", return_value=(pr, ticket, event)), \
              patch.object(self.api, "get", return_value={"run_attempt": 2}):
             self.publish("retry")
         self.assertEqual("issues/7/comments", self.api.writes[-1][0])
@@ -510,15 +524,16 @@ class ForkPush(unittest.TestCase):
         self.bin.mkdir()
         stack.enter_context(patch.dict(os.environ, {"PATH": str(self.bin) + os.pathsep + os.environ["PATH"]}))
         self.ticket = {"head": self.head, "repo": FORK, "ref": "topic"}
-        self.api = Mock()
+        self.api = Mock(repo=BASE)
         self.api.request.return_value = {"ssh_keys": []}
+        self.edits = [{"path": "README.md", "before": "new", "after": "fixed"}]
 
     def git(self, *args, cwd=None):
         return subprocess.check_output([self.real_git, *args], cwd=cwd, stderr=subprocess.PIPE, text=True).strip()
 
     def use_local_transport(self, rewind=False):
         opts = []
-        for url in [f"https://github.com/{FORK}.git", f"ssh://git@ssh.github.com:443/{FORK}.git"]:
+        for url in [f"https://github.com/{BASE}.git", f"https://github.com/{FORK}.git", f"ssh://git@ssh.github.com:443/{FORK}.git"]:
             opts.extend(["-c", f"url.{self.remote}.insteadOf={url}"])
         script = "#!/bin/sh\nset -eu\n"
         if rewind:
@@ -532,13 +547,50 @@ class ForkPush(unittest.TestCase):
 
     def test_push_preserves_the_parent_and_updates_the_existing_ref(self):
         self.use_local_transport()
-        new = push_fork(self.api, self.ticket, {"README.md": "fixed\n"}, "docs: fix guide", "test only")
+        new = push_fork(self.api, self.ticket, self.parent, self.edits, "docs: fix guide", "test only")
         self.assertEqual(new, self.git("rev-parse", "refs/heads/topic", cwd=self.remote))
         self.assertEqual(self.head, self.git("rev-parse", new + "^", cwd=self.remote))
         self.assertEqual("fixed", self.git("show", new + ":README.md", cwd=self.remote))
 
+    def test_review_and_publish_one_text_fix_in_a_large_mixed_diff(self):
+        script = "scripts/[release] check.sh"
+        before, after = "VALUE=old", "VALUE=new"
+        (self.source / "scripts").mkdir()
+        target = self.source / script
+        target.write_text(before + "\n")
+        target.chmod(0o755)
+        (self.source / "renamed.md").write_text("new\n")
+        (self.source / "README.md").unlink()
+        (self.source / "image.bin").write_bytes(b"\x00\xff")
+        (self.source / "link").symlink_to("image.bin")
+        for i in range(12):
+            (self.source / f"{i}.sql").write_text("SELECT 1;\n" * 100)
+        self.git("add", "-A", cwd=self.source)
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.org",
+                 "commit", "-qm", "test: mixed changes", cwd=self.source)
+        self.git("push", str(self.remote), "refs/heads/topic", cwd=self.source)
+        self.ticket["head"] = self.git("rev-parse", "HEAD", cwd=self.source)
+        self.use_local_transport()
+        bare = self.root / "source.git"
+        fetch_evidence(BASE, dict(self.ticket, merge_base=self.head), bare)
+        names = self.git("diff", "--name-status", self.head, self.ticket["head"], cwd=bare)
+        self.assertIn("R100\tREADME.md\trenamed.md", names)
+        self.assertIn("image.bin", names)
+        self.assertIn("11.sql", names)
+        self.assertEqual(before, self.git("show", self.ticket["head"] + ":" + script, cwd=bare))
+
+        for file in ("image.bin", "link", "README.md", "outside.md"):
+            with self.subTest(file=file), self.assertRaises(UnpublishableEdit):
+                push_fork(self.api, self.ticket, self.head, [dict(path=file, before=before, after=after)],
+                          "fix: update value", "test only")
+        new = push_fork(self.api, self.ticket, self.head, [dict(path=script, before=before, after=after)],
+                        "fix: update value", "test only")
+        self.assertEqual(after, self.git("show", new + ":" + script, cwd=self.remote))
+        self.assertTrue(self.git("ls-tree", new, "--", script, cwd=self.remote).startswith("100755 blob"))
+        self.assertEqual(script, self.git("diff", "--name-only", self.ticket["head"], new, cwd=self.remote))
+
     def test_pre_push_compare_rejects_even_a_rewind_to_an_ancestor(self):
         self.use_local_transport(rewind=True)
         with self.assertRaises(subprocess.CalledProcessError):
-            push_fork(self.api, self.ticket, {"README.md": "fixed\n"}, "docs: fix guide", "test only")
+            push_fork(self.api, self.ticket, self.parent, self.edits, "docs: fix guide", "test only")
         self.assertEqual(self.parent, self.git("rev-parse", "refs/heads/topic", cwd=self.remote))

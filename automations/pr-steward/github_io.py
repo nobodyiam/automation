@@ -14,12 +14,12 @@
 # limitations under the License.
 #
 
-"""GitHub API and a non-forcing, compare-and-swap push to a pilot PR branch."""
+"""GitHub API and a non-forcing, compare-and-swap push to the original fork branch."""
 
-import base64
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import tempfile
@@ -57,12 +57,6 @@ class GitHub:
     def post(self, path, data):
         return self.request(self.prefix + path, "POST", data)
 
-    def blob(self, repo, oid):
-        obj = self.request(f"repos/{repo}/git/blobs/{oid}")
-        if obj["sha"] != oid or obj["encoding"] != "base64":
-            raise ValueError("Unexpected Git blob response")
-        return base64.b64decode(obj["content"]).decode("utf-8")
-
     def graphql(self, query, **variables):
         result = self.request("graphql", "POST", {"query": query, "variables": variables})
         if result.get("errors"):
@@ -74,7 +68,45 @@ def query_string(value):
     return quote(value, safe="")
 
 
-def push_fork(api, ticket, contents, message, key):
+class UnpublishableEdit(ValueError):
+    """The proposed edit needs a human decision before it can be published."""
+
+
+class InvalidReplacement(UnpublishableEdit):
+    """Codex can try rebuilding this replacement against the current text."""
+
+
+def fetch_evidence(repo, ticket, directory):
+    """Make the complete PR diff and both trees readable, without checking out any PR files."""
+    revisions = [ticket["merge_base"], ticket["head"]]
+    if not all(re.fullmatch(r"[0-9a-f]{40}", oid) for oid in revisions):
+        raise ValueError("Expected immutable Git object IDs")
+    env = {"PATH": os.environ["PATH"], "HOME": str(directory.parent), "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_TERMINAL_PROMPT": "0"}
+    subprocess.run(["git", "init", "--bare", "-q", str(directory)], env=env, check=True)
+    subprocess.run(["git", "fetch", "--no-tags", "--depth=1", f"https://github.com/{repo}.git", *revisions],
+                   cwd=directory, env=env, check=True, timeout=180)
+
+
+def edit_files(edits, sources):
+    if not isinstance(edits, list) or not edits:
+        raise InvalidReplacement("The proposed fix has no exact replacements. Please clarify the intended change.")
+    result = {}
+    for edit in edits:
+        name, before, after = edit["path"], edit["before"], edit["after"]
+        if (name not in sources or not before or before == after
+                or any(ord(ch) < 32 and ch not in "\r\n\t" for ch in before + after)):
+            raise InvalidReplacement("I could not verify the proposed text change. Please clarify the intended edit.")
+        current = result.get(name, sources[name])
+        if current.count(before) != 1:
+            raise InvalidReplacement("The proposed replacement has no unique match at this head. Which occurrence should change?")
+        result[name] = current.replace(before, after, 1)
+    if not any(value != sources[name] for name, value in result.items()):
+        raise InvalidReplacement("The proposed edits cancel each other. Please confirm the intended result.")
+    return result
+
+
+def push_fork(api, ticket, merge_base, edits, message, key):
     """Use only public Git objects. No checkout, PR hooks, filters, or tests run here."""
     repo, ref, old = ticket["repo"], ticket["ref"], ticket["head"]
     with tempfile.TemporaryDirectory() as tmp:
@@ -97,7 +129,7 @@ def push_fork(api, ticket, contents, message, key):
         hook.chmod(0o700)
         env = {
             "PATH": os.environ["PATH"], "HOME": tmp, "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_TERMINAL_PROMPT": "0", "GIT_NO_REPLACE_OBJECTS": "1",
+            "GIT_TERMINAL_PROMPT": "0", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_LITERAL_PATHSPECS": "1",
             "GIT_AUTHOR_NAME": "PR Steward", "GIT_COMMITTER_NAME": "PR Steward",
             "GIT_AUTHOR_EMAIL": "41898282+github-actions[bot]@users.noreply.github.com",
             "GIT_COMMITTER_EMAIL": "41898282+github-actions[bot]@users.noreply.github.com",
@@ -108,22 +140,36 @@ def push_fork(api, ticket, contents, message, key):
             return subprocess.run(
                 ["git", "-c", f"core.hooksPath={hooks}", *args], cwd=root, env=env,
                 input=payload, check=True, capture_output=True, timeout=120,
-            ).stdout.decode().strip()
+            ).stdout
 
         git("init", "--bare", "-q")
         git("check-ref-format", "refs/heads/" + ref)
         git("fetch", "--no-tags", "--depth=1", f"https://github.com/{repo}.git", "refs/heads/" + ref)
-        if git("rev-parse", "FETCH_HEAD") != old:
+        if git("rev-parse", "FETCH_HEAD").decode().strip() != old:
             raise ValueError("The branch changed before the fix could be pushed")
+        git("fetch", "--no-tags", "--depth=1", f"https://github.com/{api.repo}.git", merge_base)
+        changed = set(git("diff", "--name-only", "--no-renames", "-z", merge_base, old).split(b"\0"))
+        sources, modes = {}, {}
+        for name in dict.fromkeys(edit["path"] for edit in edits):
+            path = name.encode()
+            if not path or path not in changed:
+                raise UnpublishableEdit("The proposed fix needs a file outside the PR diff. Should the change be expanded?")
+            entry = git("ls-tree", "-z", old, "--", name).removesuffix(b"\0").partition(b"\t")
+            metadata = entry[0].split()
+            if entry[2] != path or len(metadata) != 3 or metadata[0] not in {b"100644", b"100755"} or metadata[1] != b"blob":
+                raise UnpublishableEdit("The fix needs a file operation I cannot verify as a text replacement. How should it be handled?")
+            data = git("cat-file", "blob", metadata[2].decode())
+            text = data.decode("utf-8", errors="surrogateescape")
+            if "\x00" in text or re.search(r"[\udc80-\udcff]", text):
+                raise UnpublishableEdit("The fix needs a non-text edit. Please confirm how this file should be updated.")
+            sources[name], modes[name] = text, metadata[0].decode()
+        contents = edit_files(edits, sources)
         git("read-tree", old)
         for name, content in contents.items():
-            entry = git("ls-tree", old, "--", name).split("\t", 1)
-            if len(entry) != 2 or entry[0].split()[:2] != ["100644", "blob"]:
-                raise ValueError("The publisher only edits existing regular text files")
-            oid = git("hash-object", "-w", "--stdin", payload=content.encode())
-            git("update-index", "--cacheinfo", "100644", oid, name)
-        tree = git("write-tree")
-        new = git("commit-tree", tree, "-p", old, payload=message.encode())
+            oid = git("hash-object", "-w", "--stdin", payload=content.encode()).decode().strip()
+            git("update-index", "--cacheinfo", modes[name], oid, name)
+        tree = git("write-tree").decode().strip()
+        new = git("commit-tree", tree, "-p", old, payload=message.encode()).decode().strip()
         env["STEWARD_NEW"] = new
         env["GIT_SSH_COMMAND"] = shlex.join([
             "ssh", "-F", "/dev/null", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",

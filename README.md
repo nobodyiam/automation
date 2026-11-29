@@ -10,12 +10,13 @@ The workflow runs on the default branch of this automation repository. Upstream 
 
 - [The workflow](.github/workflows/pr-steward.yml) selects a project, gathers evidence, runs Codex in a separate job, and publishes validated results.
 - [The worker](automations/pr-steward) verifies source runs, current commits, review threads and required checks. Retries come back to this repository.
-- [Apollo's policy](projects/apolloconfig/apollo/policy.json) configures its fork name, allowed paths, CI checks and five-PR pilot. Its [review instructions](projects/apolloconfig/apollo/prompt.md) guide Codex. Closed PRs with the pilot label retain their place in the count.
+- [Apollo's policy](projects/apolloconfig/apollo/policy.json) configures the fork and CI checks. Every open Apollo PR authored by the controller owner from that owner's Apollo fork qualifies, including drafts. No enrollment label, PR count, file type or diff size determines admission.
+- [Apollo's review instructions](projects/apolloconfig/apollo/prompt.md) ask Codex to assess each review comment against the current head. It can inspect the entire diff, including renames, deletions and binary entries. For a verified fix, the publisher applies exact replacements to existing changed text files on the original feature branch. A decision or an edit the publisher cannot verify goes to the maintainer. Drafts can receive fixes and replies. The final ready notice goes only to a non-draft PR, and a human retains approval and merge.
 
 ### Connecting a project
 
-1. Add `projects/OWNER/REPO/policy.json` and `prompt.md`. The policy selects the project's protected environment, fork, base branch, allowed files and required checks. The receiver checks the actual upstream PR before assessing or publishing feedback.
-2. Enable the event forwarder in the upstream repository and add the controller as a receiving repository in its `PR_EVENT_SUBSCRIPTIONS` Actions variable. Each receiver gets every supported event. The trusted receiver filters by project, PR author, source fork, branch and pilot scope.
+1. Add `projects/OWNER/REPO/policy.json` and `prompt.md`. The policy selects the project's protected environment, fork and required checks. The receiver checks the actual upstream PR before assessing or publishing feedback.
+2. Enable the event forwarder in the upstream repository and add the controller as a receiving repository in its `PR_EVENT_SUBSCRIPTIONS` Actions variable. Each receiver gets every supported event. The trusted receiver filters by project, open PR, author and source fork.
 3. Configure the following settings. Restrict the upstream forwarding environment to its default branch and the controller project environment to this repository's default branch.
 
 | Location | Setting | Used for |
