@@ -105,8 +105,8 @@ jobs:
       - id: upstream
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
-          app-id: ${{ vars.PR_STEWARD_APP_ID }}
-          private-key: ${{ secrets.PR_STEWARD_APP_PRIVATE_KEY }}
+          app-id: ${{ vars.PR_STEWARD_UPSTREAM_APP_ID }}
+          private-key: ${{ secrets.PR_STEWARD_UPSTREAM_APP_PRIVATE_KEY }}
           owner: ${{ needs.select.outputs.owner }}
           repositories: ${{ needs.select.outputs.repo }}
           permission-actions: read
@@ -184,8 +184,8 @@ jobs:
       - id: upstream
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
-          app-id: ${{ vars.PR_STEWARD_APP_ID }}
-          private-key: ${{ secrets.PR_STEWARD_APP_PRIVATE_KEY }}
+          app-id: ${{ vars.PR_STEWARD_UPSTREAM_APP_ID }}
+          private-key: ${{ secrets.PR_STEWARD_UPSTREAM_APP_PRIVATE_KEY }}
           owner: ${{ needs.select.outputs.owner }}
           repositories: ${{ needs.select.outputs.repo }}
           permission-actions: write
@@ -209,7 +209,7 @@ jobs:
           GH_TOKEN: ${{ steps.upstream.outputs.token }}
           PR_STEWARD_BOT_LOGIN: ${{ format('{0}[bot]', steps.upstream.outputs.app-slug) }}
           CONTROLLER_ACTIONS_TOKEN: ${{ github.token }}
-          FORK_DEPLOY_KEY: ${{ secrets.PR_STEWARD_FORK_SSH_KEY }}
+          FORK_DEPLOY_KEY: ${{ secrets.PR_STEWARD_FORK_PUSH_SSH_PRIVATE_KEY }}
         run: python3 automations/pr-steward/steward.py publish
       - if: >-
           !cancelled() && steps.upstream.outcome == 'success' &&
