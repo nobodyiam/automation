@@ -3,11 +3,6 @@
   "fork_name": "apollo",
   "environment": "pr-steward-apollo",
   "receipt_prefix": "apollo-pr-steward",
-  "base_branch": "master",
-  "pilot_label": "pr-steward-pilot",
-  "max_prs": 5,
-  "max_files": 8,
-  "max_changed_lines": 400,
   "ci_workflows": [
     "build",
     "code-style-check",
@@ -28,17 +23,5 @@
     "code-style-check",
     "license",
     "CLAssistant"
-  ],
-  "allowed_paths": [
-    {
-      "pattern": "(README|SECURITY|CONTRIBUTING|CHANGES)\\.md"
-    },
-    {
-      "pattern": "(docs|doc|changes)/.+\\.md"
-    },
-    {
-      "pattern": "apollo-[\\w-]+/src/(?:main|test)/java/[\\w./-]+\\.java",
-      "exclude": "(?i)auth|permission|credential|secret|security|token|encrypt|migration|openapi"
-    }
   ]
 }

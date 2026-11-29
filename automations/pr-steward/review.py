@@ -26,7 +26,7 @@ from events import AUTHOR, BOTS, POLICY, TERMINAL_FAILURE, our_comment
 
 THREADS = """query($owner:String!,$repo:String!,$n:Int!,$after:String) {
   repository(owner:$owner,name:$repo) { pullRequest(number:$n) {
-    headRefOid reviewDecision mergeable
+    headRefOid isDraft reviewDecision mergeable
     baseRef { branchProtectionRule { requiredStatusCheckContexts } }
     reviewThreads(first:100,after:$after) {
       pageInfo {hasNextPage endCursor}
@@ -64,7 +64,7 @@ def review_state(api, ticket):
 
 
 def ready_checks(api, ticket, state):
-    if (not state or state["mergeable"] != "MERGEABLE"
+    if (not state or state["isDraft"] or state["mergeable"] != "MERGEABLE"
             or state["reviewDecision"] == "CHANGES_REQUESTED"):
         return False
     cmd = ["gh", "pr", "view", str(ticket["number"]), "--repo", api.repo,
@@ -186,38 +186,6 @@ def ci_evidence(api, event):
     return evidence
 
 
-def source_context(api, ticket, files):
-    result = {}
-    for f in files:
-        text = api.blob(ticket["repo"], f["sha"])
-        if "\x00" in text or len(text.encode()) > 100000:
-            return {}
-        result[f["filename"]] = {"text": text, "diff": f["patch"]}
-    if sum(len(f["text"]) for f in result.values()) > 160000:
-        return {}
-    return result
-
-
-def edit_files(plan, sources):
-    edits = plan["edits"]
-    if not isinstance(edits, list) or not 1 <= len(edits) <= 8:
-        raise ValueError("Expected between one and eight exact-text replacements")
-    result = {}
-    for edit in edits:
-        name, before, after = edit["path"], edit["before"], edit["after"]
-        if (name not in sources or not isinstance(before, str) or not isinstance(after, str)
-                or not before or before == after or max(len(before), len(after)) > 10000
-                or any(ord(ch) < 32 and ch not in "\r\n\t" for ch in before + after)):
-            raise ValueError("Edit outside the permitted PR files or size")
-        current = result.get(name, sources[name]["text"])
-        if current.count(before) != 1:
-            raise ValueError("Replacement has no unique match in the current file")
-        result[name] = current.replace(before, after, 1)
-    if not any(value != sources[name]["text"] for name, value in result.items()):
-        raise ValueError("The replacements cancel one another")
-    return result
-
-
 def safe_text(plan):
     text = plan["text"].strip()
     if (len(text) > 1800 or not text or "<!--" in text
@@ -235,6 +203,6 @@ def was_sent(items, receipt):
 
 
 def trusted_reviewer(event):
-    return (event["kind"] in {"pull_request_review", "pull_request_review_comment"} and event.get("author_type") == "User"
+    return (event["kind"] in {"pull_request_review", "pull_request_review_comment"}
             or event.get("verified_editor") or event.get("author") in BOTS or event.get("author") == AUTHOR
             or event.get("association") in {"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"})

@@ -20,15 +20,16 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 
-from events import AUTHOR, BASE, BASE_BRANCH, CONTROLLER, FORK, LABEL, PROJECT_DIR, admitted, destination, identify, pilot_files
-from github_io import GitHub, push_fork
+from events import AUTHOR, BASE, CONTROLLER, FORK, PROJECT_DIR, destination, identify
+from github_io import GitHub, InvalidReplacement, UnpublishableEdit, fetch_evidence, push_fork
 from project import dispatch_input
 from review import (
-    awaiting_decision, ci_evidence, conversation, decision_tag, discussion_digest, edit_files, existing_clean_review,
-    marker, ready_checks, ready_receipt, review_in_progress, review_state, safe_text, source_context,
+    awaiting_decision, ci_evidence, conversation, decision_tag, discussion_digest, existing_clean_review,
+    marker, ready_checks, ready_receipt, review_in_progress, review_state, safe_text,
     trusted_reviewer, was_sent,
 )
 
@@ -47,7 +48,7 @@ def output(name, value):
 
 
 def simple(action, text=""):
-    return {"action": action, "pilot_eligible": True, "text": text, "subject": "", "edits": []}
+    return {"action": action, "text": text, "subject": "", "edits": []}
 
 
 def load_run(api):
@@ -92,27 +93,12 @@ def previous_fixes(api, number, event):
     return seen, rounds
 
 
-def snapshot(api, run):
-    identified = identify(api, run)
-    if not identified:
-        return None
-    pr, ticket, event = identified
-    if not admitted(api, pr):
-        return None
-    files = pilot_files(api, pr)
-    enrolled = LABEL in {label["name"] for label in pr["labels"]}
-    if not files and not enrolled:
-        return None
-    return pr, ticket, event, files
-
-
-def prepare(api, run, final_only, folder):
-    current = snapshot(api, run)
+def prepare(api, run, final_only, folder, attempt=0):
+    current = identify(api, run)
     if not current:
         return
-    pr, ticket, event, files = current
+    pr, ticket, event = current
     number = ticket["number"]
-    enrolled = any(label["name"] == LABEL for label in pr["labels"])
     trusted = event["kind"] in {"ci", "status"} or trusted_reviewer(event)
     if not trusted:
         return
@@ -126,18 +112,16 @@ def prepare(api, run, final_only, folder):
     digest = discussion_digest(threads, discussion)
     final = final_only or event["kind"] == "status"
     plan = None
-    if not files:
-        if was_sent(comments, marker("scope-" + ticket["head"])):
+    if final:
+        if pr["draft"]:
             return
-        plan = dict(simple("decision"), pilot_eligible=False)
-    elif final:
         if awaiting_decision(discussion, ticket["head"]) or review_in_progress(ticket["head"], comments):
             plan = simple("skip")
-        elif review["mergeable"] == "CONFLICTING" and enrolled:
-            plan = simple("decision", f"The PR conflicts with {BASE_BRANCH}. Please decide how to reconcile the branches.")
+        elif review["mergeable"] == "CONFLICTING":
+            plan = simple("decision", f"The PR conflicts with {pr['base']['ref']}. Please decide how to reconcile the branches.")
         elif was_sent(comments, marker("ready-" + ticket["head"] + digest)) or not ready_checks(api, ticket, review):
             plan = simple("skip")
-        elif enrolled and not threads and not discussion and existing_clean_review(ticket, comments, reviews):
+        elif not threads and not discussion and existing_clean_review(ticket, comments, reviews):
             plan = simple("ready", "The required checks passed and an independent review found no outstanding findings.")
     else:
         if event["kind"] == "pull_request_review_comment":
@@ -151,26 +135,25 @@ def prepare(api, run, final_only, folder):
         if plan is None and previous_fixes(api, number, event)[0]:
             plan = simple("skip")
 
-    if plan and plan["action"] == "skip" and (final or not enrolled):
+    if plan and plan["action"] == "skip" and final:
         return
     ticket["discussion"] = digest
     ticket["event"] = event["id"]
     ticket["final"] = final
     if plan is None:
-        sources = source_context(api, ticket, files)
-        if not sources:
-            plan = simple("decision", "The current changes exceed the files I can verify automatically. Please review the PR.")
-            plan["pilot_eligible"] = enrolled
-        else:
-            evidence = {"task": "final review" if final else "respond to feedback",
-                        "head": ticket["head"], "title": pr["title"], "description": (pr["body"] or "")[:5000],
-                        "feedback": None if final else event, "unresolved_threads": threads,
-                        "conversation_and_reviews": discussion, "files": sources}
-            if not final and event["kind"] == "ci":
-                evidence["failures"] = ci_evidence(api, event)
-            instructions = (PROJECT_DIR / "prompt.md").read_text()
-            (folder / "prompt.md").write_text(instructions + "\n\n" + json.dumps(evidence, ensure_ascii=False))
-            output("model", "true")
+        comparison = api.get(f"compare/{ticket['base']}...{ticket['head']}?per_page=1")
+        ticket["merge_base"] = comparison["merge_base_commit"]["sha"]
+        evidence = {"task": "final review" if final else "respond to feedback",
+                    "head": ticket["head"], "merge_base": ticket["merge_base"], "title": pr["title"],
+                    "description": pr["body"] or "", "feedback": None if final else event,
+                    "unresolved_threads": threads, "conversation_and_reviews": discussion}
+        if attempt:
+            evidence["reassessment"] = "Recheck the current discussion and verify each replacement has exactly one match at this head."
+        if not final and event["kind"] == "ci":
+            evidence["failures"] = ci_evidence(api, event)
+        save(folder / "review.json", evidence)
+        shutil.copyfile(PROJECT_DIR / "prompt.md", folder / "prompt.md")
+        output("model", "true")
     if plan:
         save(folder / "plan.json", plan)
     save(folder / "ticket.json", ticket)
@@ -196,7 +179,7 @@ def reassess(api, run, ticket, event, final_only, attempt):
              "Please confirm which feedback is still current.", marker("changed-" + event["id"]))
 
 
-def fix(api, ticket, event, files, plan):
+def fix(api, ticket, event, merge_base, plan):
     number = ticket["number"]
     seen, rounds = previous_fixes(api, number, event)
     if seen:
@@ -206,33 +189,29 @@ def fix(api, ticket, event, files, plan):
              marker("rounds-" + feedback_key(event)))
         return
     title = plan["subject"]
-    if not re.fullmatch(r"(?:fix|test|docs|style|refactor)(?:\([a-z0-9-]+\))?: [^@\r\n\x00-\x1f]{3,90}", title):
+    if not re.fullmatch(r"(?:fix|test|docs|style|refactor|ci|build|chore|perf|feat)(?:\([a-z0-9-]+\))?: [^@\r\n\x00-\x1f]{3,90}", title):
         raise ValueError("Invalid Conventional Commit subject")
-    edits = edit_files(plan, source_context(api, ticket, files))
-    tree = api.request(f"repos/{ticket['repo']}/git/trees/{ticket['head']}?recursive=1")
-    normal = {e["path"]: e["sha"] for e in tree["tree"] if e["type"] == "blob" and e["mode"] == "100644"}
-    oids = {f["filename"]: f["sha"] for f in files}
-    if any(normal.get(name) != oids[name] for name in edits):
-        raise ValueError("The edit no longer matches a regular file at the expected head")
     trailer = "Steward-event: " + event["id"] + "\nSteward-feedback: " + feedback_key(event)
-    if destination(api.get(f"pulls/{number}")) != {k: ticket[k] for k in ("number", "repo", "ref", "head")}:
+    if destination(api.get(f"pulls/{number}")) != ticket:
         raise ValueError("PR changed during publication")
-    push_fork(api, ticket, edits, title + "\n\n" + trailer, os.environ["FORK_DEPLOY_KEY"])
+    push_fork(api, ticket, merge_base, plan["edits"], title + "\n\n" + trailer, os.environ["FORK_DEPLOY_KEY"])
 
 
 def publish(api, run, final_only, attempt, folder):
     expected, plan = read(folder / "ticket.json"), read(folder / "plan.json")
-    current = snapshot(api, run)
+    current = identify(api, run)
     if not current:
         return
-    pr, ticket, event, files = current
+    pr, ticket, event = current
     number = ticket["number"]
     final = final_only or event["kind"] == "status"
     if (number, ticket["repo"], ticket["ref"], event["id"], final) != (
             expected["number"], expected["repo"], expected["ref"], expected["event"], expected["final"]):
         return
-    if ticket["head"] != expected["head"]:
+    if any(ticket[k] != expected[k] for k in ("head", "base", "base_ref")):
         reassess(api, run, ticket, event, final_only, attempt)
+        return
+    if final and pr["draft"]:
         return
     if event["kind"] == "pull_request_review_comment" or plan["action"] in {"ready", "fix", "decision", "reply"}:
         state, threads = review_state(api, ticket)
@@ -251,28 +230,29 @@ def publish(api, run, final_only, attempt, folder):
         if digest != expected["discussion"] and plan["action"] != "skip":
             reassess(api, run, ticket, event, final_only, attempt)
             return
-    enrolled = LABEL in {label["name"] for label in pr["labels"]}
-    if plan["pilot_eligible"] is not True:
-        if enrolled:
-            note(api, number, event, f"@{AUTHOR} The current changes need maintainer review outside the low-risk pilot.",
-                 marker("scope-" + ticket["head"]))
-        return
-    if not enrolled:
-        api.post(f"issues/{number}/labels", {"labels": [LABEL]})
     action = plan["action"]
     receipt = marker(event["id"])
-    if action == "fix" and files:
+    if action == "fix":
         if final:
             event = {"kind": "final", "id": "final-" + ticket["head"]}
         try:
-            fix(api, ticket, event, files, plan)
+            if ticket["ref"] in {"main", "master", pr["head"]["repo"]["default_branch"]}:
+                raise UnpublishableEdit("The proposed fix would write to a primary branch of your fork. "
+                                        "Please apply it yourself or move it to a feature branch.")
+            fix(api, ticket, event, expected["merge_base"], plan)
+            return
+        except UnpublishableEdit as error:
+            if isinstance(error, InvalidReplacement) and attempt == 0:
+                dispatch(run, final_only, 1)
+                return
+            action, plan = "decision", simple("decision", str(error))
         except (ValueError, RuntimeError, OSError, subprocess.CalledProcessError):
             fresh = destination(api.get(f"pulls/{number}"))
             if fresh == ticket:
                 raise
             if fresh and (fresh["repo"], fresh["ref"]) == (ticket["repo"], ticket["ref"]):
                 reassess(api, run, fresh, event, final_only, attempt)
-        return
+            return
     if action == "retry" and event["kind"] == "ci" and not final:
         live = api.get(f"actions/runs/{event['run']}")
         if live["run_attempt"] == event["attempt"] == 1:
@@ -304,10 +284,10 @@ def publish(api, run, final_only, attempt, folder):
 
 
 def recover(api, run, final_only, attempt):
-    current = snapshot(api, run)
+    current = identify(api, run)
     if not current:
         return
-    _, ticket, event, _ = current
+    _, ticket, event = current
     if attempt == 0:
         dispatch(run, final_only, 1)
     else:
@@ -318,11 +298,14 @@ def recover(api, run, final_only, attempt):
 
 if __name__ == "__main__":
     api = GitHub(BASE)
-    run, final_only, attempt = load_run(api)
     folder = Path(os.environ["RUNNER_TEMP"]) / "steward"
     folder.mkdir(exist_ok=True)
+    if sys.argv[1] == "fetch-evidence":
+        fetch_evidence(BASE, read(folder / "ticket.json"), folder / "source.git")
+        sys.exit(0)
+    run, final_only, attempt = load_run(api)
     if sys.argv[1] == "prepare":
-        prepare(api, run, final_only, folder)
+        prepare(api, run, final_only, folder, attempt)
     elif sys.argv[1] == "publish":
         publish(api, run, final_only, attempt, folder)
     elif sys.argv[1] == "recover":

@@ -145,6 +145,8 @@ jobs:
         with:
           name: steward-input
           path: ${{ runner.temp }}/steward
+      - name: Fetch the two public review snapshots without checking out PR code
+        run: python3 automations/pr-steward/steward.py fetch-evidence
       - name: Assess the current diff and feedback
         uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1
         with:

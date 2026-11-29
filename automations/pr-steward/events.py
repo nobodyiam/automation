@@ -25,11 +25,10 @@ from project import load_project
 
 
 PROJECT_DIR, POLICY = load_project(os.environ.get("SOURCE_REPOSITORY", ""))
-BASE, BASE_BRANCH = POLICY["upstream"], POLICY["base_branch"]
+BASE = POLICY["upstream"]
 CONTROLLER = os.environ.get("GITHUB_REPOSITORY", "")
 AUTHOR = CONTROLLER.partition("/")[0]
 FORK = f"{AUTHOR}/{POLICY['fork_name']}"
-LABEL = POLICY["pilot_label"]
 RELAY = ".github/workflows/pr-event-signal.yml"
 CI_FILES = set(POLICY["ci_workflows"])
 BOTS = {"github-actions[bot]", "coderabbitai[bot]", "copilot-pull-request-reviewer[bot]",
@@ -47,15 +46,12 @@ def destination(pr):
     head, base = pr["head"], pr["base"]
     repo = head.get("repo") or {}
     ref = head["ref"]
-    if (pr["state"] != "open" or pr["draft"] or pr["user"]["login"] != AUTHOR
-            or base["repo"]["full_name"] != BASE or base["ref"] != BASE_BRANCH
+    if (pr["state"] != "open" or pr["user"]["login"] != AUTHOR or base["repo"]["full_name"] != BASE
             or repo.get("full_name") != FORK or repo.get("private", True)
-            or ref in {repo.get("default_branch"), "main", "master", "gh-pages"}
-            or ref.startswith(("release/", "release-", "ghsa-", "dependabot/"))
-            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,195}", ref)
-            or not re.fullmatch(r"[0-9a-f]{40}", head["sha"])):
+            or not all(re.fullmatch(r"[0-9a-f]{40}", side["sha"]) for side in (head, base))):
         return None
-    return {"number": pr["number"], "repo": repo["full_name"], "ref": ref, "head": head["sha"]}
+    return {"number": pr["number"], "repo": repo["full_name"], "ref": ref, "head": head["sha"],
+            "base": base["sha"], "base_ref": base["ref"]}
 
 
 def review_event(api, run, pr, object_id):
@@ -89,20 +85,20 @@ def review_event(api, run, pr, object_id):
             return None
     if our_comment(item) and f"<!-- {POLICY['receipt_prefix']}:" in body:
         return None
-    # A participant can ask a question on an enrolled PR. Bot input is limited to
-    # the installed review apps so that status reporters cannot start feedback loops.
-    if user["type"] == "Bot" and user["login"] not in BOTS and not editor:
+    # Review events already identify a specific reviewer and PR. Keep the bot
+    # allowlist only for general conversation, which also includes status reporters.
+    if kind == "issue_comment" and user["type"] == "Bot" and user["login"] not in BOTS and not editor:
         return None
     fingerprint = hashlib.sha256(body.encode()).hexdigest()[:16]
-    event = {"kind": kind, "id": f"{kind}-{object_id}-{fingerprint}", "body": body[:16000],
+    event = {"kind": kind, "id": f"{kind}-{object_id}-{fingerprint}", "body": body,
              "url": item["html_url"], "author": user["login"], "author_type": user["type"],
              "association": item.get("author_association"), "verified_editor": editor}
     if kind == "pull_request_review_comment":
-        event.update(path=item["path"], line=item.get("line"), hunk=item.get("diff_hunk", "")[-3500:],
+        event.update(path=item["path"], line=item.get("line"), hunk=item.get("diff_hunk", ""),
                      root=item.get("in_reply_to_id") or object_id)
         # Previous-head comments can still describe the same bug. Let the model
         # compare the hunk with the actual file at the head used for publication.
-    if (not body.strip() or kind == "pull_request_review" and item["state"] == "APPROVED"
+    if (not body.strip()
             or "<!-- codex-review-state:v1 " in body and user["login"] == "chatgpt-codex-connector[bot]"):
         event["kind"] = "status"
     return event
@@ -181,7 +177,7 @@ def identify(api, run):
         head_repo = (run.get("head_repository") or {}).get("full_name")
         if not numbers and head_repo == FORK:
             head = query_string(head_repo.split("/")[0] + ":" + run["head_branch"])
-            numbers = [p["number"] for p in api.list(f"pulls?state=open&base={query_string(BASE_BRANCH)}&head={head}")]
+            numbers = [p["number"] for p in api.list(f"pulls?state=open&head={head}")]
         if len(numbers) != 1:
             return None
         pr = api.get(f"pulls/{numbers[0]}")
@@ -201,30 +197,3 @@ def identify(api, run):
             event = {"kind": kind, "id": f"ci-{run['id']}-{run['run_attempt']}", "url": run["html_url"],
                      "run": run["id"], "attempt": run["run_attempt"], "workflow": run["name"]}
     return (pr, ticket, event) if event else None
-
-
-def allowed_path(name):
-    if (len(name) > 240 or not re.fullmatch(r"[\w./-]+", name)
-            or any(part.startswith(".") or not part for part in name.split("/"))):
-        return False
-    return any(re.fullmatch(rule["pattern"], name) and
-               (not rule.get("exclude") or not re.search(rule["exclude"], name))
-               for rule in POLICY["allowed_paths"])
-
-
-def pilot_files(api, pr):
-    if pr["changed_files"] > POLICY["max_files"] or pr["additions"] + pr["deletions"] > POLICY["max_changed_lines"]:
-        return []
-    files = api.list(f"pulls/{pr['number']}/files?per_page=100")
-    if (len(files) != pr["changed_files"] or any(
-            not allowed_path(f["filename"]) or f["status"] not in {"added", "modified"}
-            or not f.get("patch") for f in files)):
-        return []
-    return files
-
-
-def admitted(api, pr):
-    if LABEL in {label["name"] for label in pr["labels"]}:
-        return True
-    members = api.list(f"issues?state=all&labels={LABEL}&per_page=100")
-    return len([i for i in members if "pull_request" in i]) < POLICY["max_prs"]
