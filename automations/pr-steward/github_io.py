@@ -58,7 +58,17 @@ class GitHub:
         return self.request(self.prefix + path, "POST", data)
 
     def graphql(self, query, **variables):
-        result = self.request("graphql", "POST", {"query": query, "variables": variables})
+        try:
+            result = self.request("graphql", "POST", {"query": query, "variables": variables})
+        except subprocess.CalledProcessError as error:
+            # gh exits nonzero for GraphQL field errors. Log their type and path,
+            # without logging the response data or any comment bodies.
+            try:
+                errors = json.loads(error.stdout)["errors"]
+            except (ValueError, KeyError, TypeError):
+                raise error
+            fields = [(e.get("type"), e.get("path")) for e in errors]
+            raise RuntimeError(f"GitHub GraphQL field errors: {fields}") from error
         if result.get("errors"):
             raise ValueError("GitHub rejected the GraphQL operation")
         return result["data"]

@@ -22,12 +22,12 @@ import re
 import subprocess
 
 from events import AUTHOR, BOTS, POLICY, TERMINAL_FAILURE, our_comment
+from github_io import query_string
 
 
 THREADS = """query($owner:String!,$repo:String!,$n:Int!,$after:String) {
   repository(owner:$owner,name:$repo) { pullRequest(number:$n) {
     headRefOid isDraft reviewDecision mergeable
-    baseRef { branchProtectionRule { requiredStatusCheckContexts } }
     reviewThreads(first:100,after:$after) {
       pageInfo {hasNextPage endCursor}
       nodes { isResolved isOutdated path
@@ -77,8 +77,16 @@ def ready_checks(api, ticket, state):
         name = item.get("name") or item.get("context")
         value = (item.get("conclusion") or item.get("state") or item.get("status") or "").upper()
         checks.setdefault(name, set()).add(value)
-    rule = (state.get("baseRef") or {}).get("branchProtectionRule") or {}
-    required = QUEUE_CHECKS.union(rule.get("requiredStatusCheckContexts") or [])
+    # The public branch summary exposes required check names with Contents read.
+    # The GraphQL branchProtectionRule field requires separate privileges.
+    branch = api.get("branches/" + query_string(ticket["base_ref"]))
+    if branch["commit"]["sha"] != ticket["base"]:
+        return False
+    protection = branch.get("protection") or {}
+    contexts = (protection.get("required_status_checks") or {}).get("contexts")
+    if branch["protected"] and not isinstance(contexts, list):
+        return False
+    required = QUEUE_CHECKS.union(contexts or [])
     return (all(checks.get(name) == {"SUCCESS"} for name in required)
             and all(values <= {"SUCCESS", "NEUTRAL", "SKIPPED"} for values in checks.values()))
 
