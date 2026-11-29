@@ -36,11 +36,11 @@ on:
     secrets:
       OPENAI_API_KEY:
         required: true
-      # Resolved from the protected job environment; the caller only passes the model key.
+      # The caller passes these names. Their values belong to the protected job environment.
       PR_STEWARD_UPSTREAM_APP_PRIVATE_KEY:
-        required: false
+        required: true
       PR_STEWARD_FORK_PUSH_SSH_PRIVATE_KEY:
-        required: false
+        required: true
 permissions: {}
 env:
   VERIFIED_PR: ${{ inputs.number }}
