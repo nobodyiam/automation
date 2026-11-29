@@ -258,6 +258,16 @@ class Events(unittest.TestCase):
         self.api.pr["head"]["repo"]["full_name"] = "another/fork"
         self.assertIsNone(events.identify(self.api, run))
 
+    def test_terminal_commit_status_rechecks_only_the_matching_live_pr(self):
+        run = dict(signal(), event="status", display_title=f"Commit status {HEAD} success",
+                   head_sha=BASE_SHA, head_branch="master")
+        with patch.object(self.api, "list", return_value=[self.api.pr]):
+            for state in ("success", "failure", "error"):
+                _, ticket, event = events.identify(self.api, dict(run, display_title=f"Commit status {HEAD} {state}"))
+                self.assertEqual((HEAD, "status"), (ticket["head"], event["kind"]))
+            for title in (f"Commit status {HEAD} pending", f"Commit status {BASE_SHA} success", "PR event 7 0"):
+                self.assertIsNone(events.identify(self.api, dict(run, display_title=title)))
+
     def test_external_check_wakes_only_the_current_head(self):
         run = dict(signal(), event="check_run", display_title="PR event 0 81")
         check = {"id": 81, "status": "completed", "app": {"slug": "coderabbitai"}, "head_sha": HEAD}
