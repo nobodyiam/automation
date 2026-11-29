@@ -231,6 +231,14 @@ class Events(unittest.TestCase):
         self.api.item["body"] += "\n\n" + review.marker("the-steward-reply")
         self.assertIsNone(events.identify(self.api, signal()))
 
+    def test_ready_transition_is_bound_to_the_fork_and_current_head(self):
+        r = dict(signal(), event="pull_request", display_title="PR event 7 0",
+                 head_sha=HEAD, head_repository={"full_name": FORK})
+        self.assertEqual("status", events.identify(self.api, r)[2]["kind"])
+        self.assertIsNone(events.identify(self.api, dict(r, head_sha="0" * 40)))
+        self.api.pr["draft"] = True
+        self.assertIsNone(events.identify(self.api, r))
+
     def test_external_check_wakes_only_the_current_head(self):
         run = dict(signal(), event="check_run", display_title="PR event 0 81")
         check = {"id": 81, "status": "completed", "app": {"slug": "coderabbitai"}, "head_sha": HEAD}
@@ -299,7 +307,8 @@ class Handling(unittest.TestCase):
         self.assertTrue(review.was_sent([comment(WRITER, "Bot")], body))
         self.assertFalse(review.was_sent([comment("github-actions[bot]", "Bot"), comment(WRITER, "User")], body))
 
-    def test_factual_reply_once_in_original_thread_and_skip_is_silent(self):
+    @patch("steward.ready_checks", return_value=False)
+    def test_factual_reply_once_in_original_thread_and_skip_is_silent(self, _):
         self.prepare()
         self.assertIn("Which value is used?", (self.folder / "review.json").read_text())
         self.publish("skip")
@@ -307,8 +316,9 @@ class Handling(unittest.TestCase):
         self.publish("reply", "The guide uses three.")
         self.publish("reply", "The guide uses three.")
         self.assertEqual(1, sum(p == "pulls/7/comments/21/replies" for p, _ in self.api.writes))
+        (self.folder / "output").write_text("")
         self.prepare()
-        self.assertEqual("skip", steward.read(self.folder / "plan.json")["action"])
+        self.assertEqual("", (self.folder / "output").read_text())
 
     def test_fix_uses_the_original_branch_and_no_comment(self):
         self.prepare()
@@ -322,8 +332,9 @@ class Handling(unittest.TestCase):
         self.assertIn("Steward-feedback: thread-21", message)
         self.assertFalse(self.api.writes)
         self.api.pr_commits.append({"commit": {"message": message}})
+        (self.folder / "output").write_text("")
         self.prepare()
-        self.assertEqual("skip", steward.read(self.folder / "plan.json")["action"])
+        self.assertEqual("", (self.folder / "output").read_text())
 
     def test_stale_head_or_resolved_thread_cannot_publish(self):
         self.prepare()
@@ -337,9 +348,65 @@ class Handling(unittest.TestCase):
         self.receiver.writes.clear()
         self.api.pr["head"]["sha"] = HEAD
         self.api.threads[0]["isResolved"] = True
-        self.publish("reply", "The guide uses three.")
+        with patch("steward.ready_checks", return_value=True):
+            self.publish("reply", "The guide uses three.")
         self.assertEqual(["actions/workflows/pr-steward.yml/dispatches"], [p for p, _ in self.receiver.writes])
         self.assertEqual("true", self.receiver.writes[0][1]["inputs"]["final_only"])
+
+    def test_route_discards_draft_status_before_the_pr_queue(self):
+        self.api.pr["draft"] = True
+        steward.route(self.api, signal(), True)
+        self.assertFalse((self.folder / "output").exists())
+        steward.route(self.api, signal(), False)
+        self.assertIn("number=7", (self.folder / "output").read_text())
+        with patch.dict(os.environ, {"VERIFIED_PR": "8"}):
+            self.assertIsNone(steward.current_event(self.api, signal()))
+
+    def test_pending_rollup_does_not_queue_a_readiness_worker(self):
+        state = {"mergeable": "MERGEABLE", "headRefOid": HEAD, "commits": {"nodes": [
+            {"commit": {"oid": HEAD, "statusCheckRollup": {"state": "PENDING"}}}]}}
+        with patch.object(self.api, "graphql", return_value={"repository": {"pullRequest": state}}):
+            steward.route(self.api, signal(), True)
+            self.assertFalse((self.folder / "output").exists())
+            state["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"] = "SUCCESS"
+            steward.route(self.api, signal(), True)
+            self.assertIn("reason=readiness", (self.folder / "output").read_text())
+
+    def test_silent_skip_is_private_and_bound_to_head_discussion_and_workflow(self):
+        self.api.pr["draft"] = True
+        with patch.dict(os.environ, {"GITHUB_SHA": HEAD, "RECEIPT_READ_TOKEN": "read"}):
+            controller = Mock()
+            controller.get.return_value = {"artifacts": []}
+            self.receiver_client.return_value = controller
+            self.prepare()
+            expected = steward.read(self.folder / "ticket.json")
+            self.publish("skip")
+            key = steward.skip_key(expected)
+            self.assertIn("skip_receipt=" + key, (self.folder / "output").read_text())
+            self.assertNotEqual(key, steward.skip_key(dict(expected, discussion="new discussion")))
+            self.assertNotEqual(key, steward.skip_key(dict(expected, head="another head")))
+            self.assertEqual([], self.api.writes)
+            artifact = {"name": key, "expired": False, "workflow_run": {"head_sha": HEAD, "head_branch": "trunk", "id": 1}}
+            origin = {"event": "workflow_dispatch", "conclusion": "success", "path": ".github/workflows/pr-steward.yml"}
+            controller.get.side_effect = [{"artifacts": [artifact]}, origin]
+            (self.folder / "output").write_text("")
+            self.prepare()
+            self.assertEqual("", (self.folder / "output").read_text())
+            controller.get.side_effect = [{"artifacts": [artifact]}, dict(origin, event="pull_request")]
+            self.assertFalse(steward.already_skipped(expected))
+
+    def test_recovery_suppresses_passive_mentions_and_deduplicates_one_failed_stage(self):
+        with patch.dict(os.environ, {"GITHUB_RUN_ID": "123", "FAILURE_STAGE": "assess"}):
+            steward.recover(self.api, signal(), True, 1)
+            self.assertFalse(self.api.writes)
+            steward.recover(self.api, signal(), False, 1)
+            self.api.item["body"] += " Follow-up."
+            steward.recover(self.api, signal(), False, 1)
+            self.assertEqual(1, len(self.api.issue_comments))
+            self.assertIn("assess step failed twice", self.api.issue_comments[0]["body"])
+        self.api.pr["draft"] = True
+        steward.recover(self.api, signal(), True, 0)
+        self.assertFalse(self.receiver.writes)
 
     def test_ready_rechecks_current_threads_and_all_checks(self):
         self.api.threads = []
@@ -401,8 +468,9 @@ class Handling(unittest.TestCase):
                 self.prepare()
                 with patch("steward.push_fork", side_effect=UnpublishableEdit("Which occurrence should change?")) as push:
                     self.publish("fix", subject="fix: correct default")
+                    (self.folder / "output").write_text("")
                     self.prepare()
-                    self.assertEqual("skip", steward.read(self.folder / "plan.json")["action"])
+                    self.assertEqual("", (self.folder / "output").read_text())
                     self.assertEqual(not primary, push.called)
                 self.assertEqual(["issues/7/comments"], [path for path, _ in self.api.writes])
                 self.assertIn(f"@{AUTHOR}", self.api.issue_comments[0]["body"])

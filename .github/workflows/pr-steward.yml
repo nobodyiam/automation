@@ -15,11 +15,12 @@
 #
 
 name: PR Steward
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('{0} · upstream run {1} · {2} (attempt {3})', inputs.source_repository, inputs.source_run_id, inputs.final_only && 'readiness' || 'event', inputs.attempt) || github.event.pull_request.title }}
 
 on:
   pull_request:
     paths:
-      - .github/workflows/pr-steward.yml
+      - .github/workflows/pr-steward*.yml
       - automations/pr-steward/**
       - projects/**
   workflow_dispatch:
@@ -42,10 +43,6 @@ on:
         default: '0'
 
 permissions: {}
-concurrency:
-  group: pr-steward-${{ inputs.source_repository || github.event_name }}
-  queue: max
-
 env:
   SOURCE_REPOSITORY: ${{ inputs.source_repository }}
   CONTROLLER_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -86,7 +83,7 @@ jobs:
           ACTIVE_PROJECTS: ${{ vars.PR_STEWARD_ACTIVE_PROJECTS }}
         run: python3 automations/pr-steward/project.py
 
-  prepare:
+  route:
     needs: select
     if: needs.select.outputs.enabled == 'true'
     runs-on: ubuntu-latest
@@ -95,8 +92,8 @@ jobs:
     permissions:
       contents: read
     outputs:
-      active: ${{ steps.prepare.outputs.active }}
-      model: ${{ steps.prepare.outputs.model }}
+      number: ${{ steps.route.outputs.number }}
+      reason: ${{ steps.route.outputs.reason }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -115,109 +112,28 @@ jobs:
           permission-pull-requests: read
           permission-checks: read
           permission-statuses: read
-      - id: prepare
+      - id: route
         env:
           GH_TOKEN: ${{ steps.upstream.outputs.token }}
           PR_STEWARD_BOT_LOGIN: ${{ format('{0}[bot]', steps.upstream.outputs.app-slug) }}
-        run: python3 automations/pr-steward/steward.py prepare
-      - if: steps.prepare.outputs.active == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: steward-input
-          path: ${{ runner.temp }}/steward/
-          if-no-files-found: error
-          retention-days: 1
-          overwrite: true
+        run: python3 automations/pr-steward/steward.py route
 
-  assess:
-    needs: prepare
-    if: needs.prepare.outputs.model == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: steward-input
-          path: ${{ runner.temp }}/steward
-      - name: Fetch the two public review snapshots without checking out PR code
-        run: python3 automations/pr-steward/steward.py fetch-evidence
-      - name: Assess the current diff and feedback
-        uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1
-        with:
-          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
-          prompt-file: ${{ runner.temp }}/steward/prompt.md
-          output-file: ${{ runner.temp }}/steward/plan.json
-          output-schema-file: ${{ github.workspace }}/automations/pr-steward/plan.schema.json
-          working-directory: ${{ runner.temp }}/steward
-          permission-profile: ':read-only'
-          safety-strategy: drop-sudo
-          allow-users: '*'
-          allow-bot-users: ${{ github.actor }}
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: steward-assessment
-          path: ${{ runner.temp }}/steward/plan.json
-          if-no-files-found: error
-          retention-days: 1
-          overwrite: true
-
-  publish:
-    needs: [select, prepare, assess]
-    if: >-
-      always() && !cancelled() &&
-      (needs.prepare.result == 'failure' || needs.prepare.outputs.active == 'true')
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    environment: ${{ needs.select.outputs.environment }}
+  handle:
+    name: "PR #${{ needs.route.outputs.number }} · ${{ needs.route.outputs.reason }}"
+    needs: [select, route]
+    if: needs.route.outputs.number != ''
+    concurrency:
+      group: steward-${{ inputs.source_repository }}-pr-${{ needs.route.outputs.number }}
+      queue: max
     permissions:
       contents: read
       actions: write
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - id: upstream
-        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
-        with:
-          app-id: ${{ vars.PR_STEWARD_UPSTREAM_APP_ID }}
-          private-key: ${{ secrets.PR_STEWARD_UPSTREAM_APP_PRIVATE_KEY }}
-          owner: ${{ needs.select.outputs.owner }}
-          repositories: ${{ needs.select.outputs.repo }}
-          permission-actions: write
-          permission-contents: read
-          permission-issues: read
-          permission-pull-requests: write
-          permission-checks: read
-          permission-statuses: read
-      - if: needs.prepare.result == 'success' && needs.assess.result != 'failure'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: steward-input
-          path: ${{ runner.temp }}/steward
-      - if: needs.assess.result == 'success'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: steward-assessment
-          path: ${{ runner.temp }}/steward
-      - if: needs.prepare.result == 'success' && needs.assess.result != 'failure'
-        env:
-          GH_TOKEN: ${{ steps.upstream.outputs.token }}
-          PR_STEWARD_BOT_LOGIN: ${{ format('{0}[bot]', steps.upstream.outputs.app-slug) }}
-          CONTROLLER_ACTIONS_TOKEN: ${{ github.token }}
-          FORK_DEPLOY_KEY: ${{ secrets.PR_STEWARD_FORK_PUSH_SSH_PRIVATE_KEY }}
-        run: python3 automations/pr-steward/steward.py publish
-      - if: >-
-          !cancelled() && steps.upstream.outcome == 'success' &&
-          (failure() || needs.prepare.result == 'failure' || needs.assess.result == 'failure')
-        env:
-          GH_TOKEN: ${{ steps.upstream.outputs.token }}
-          PR_STEWARD_BOT_LOGIN: ${{ format('{0}[bot]', steps.upstream.outputs.app-slug) }}
-          CONTROLLER_ACTIONS_TOKEN: ${{ github.token }}
-        run: python3 automations/pr-steward/steward.py recover
+    uses: ./.github/workflows/pr-steward-handle.yml
+    with:
+      source_repository: ${{ inputs.source_repository }}
+      owner: ${{ needs.select.outputs.owner }}
+      repo: ${{ needs.select.outputs.repo }}
+      environment: ${{ needs.select.outputs.environment }}
+      number: ${{ needs.route.outputs.number }}
+    secrets:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
