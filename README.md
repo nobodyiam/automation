@@ -24,10 +24,14 @@ The workflow runs on the default branch of this automation repository. Upstream 
 | Upstream repository variable | `PR_EVENT_SUBSCRIPTIONS` | Apollo uses `{"nobodyiam/automation":{"workflow":"pr-steward.yml","token_id":"53838070"}}`. The map key is the destination. The numeric suffix selects its credential. |
 | Upstream environment secret | `PR_EVENT_DISPATCH_TOKEN_53838070` | Personal access token with Actions write access to this private receiver. |
 | Controller repository variable | `PR_STEWARD_ACTIVE_PROJECTS` | Whitespace-separated upstream names enabled for processing. Remove a name to keep receiving events while pausing handling. |
+| Controller repository variable | `PR_STEWARD_MODEL` | Codex model ID for assessments across all enabled projects. |
+| Controller repository variable | `PR_STEWARD_REASONING_EFFORT` | Codex reasoning effort for those assessments. Choose a level supported by the selected model. |
 | Controller repository secret | `OPENAI_API_KEY` | Calls Codex in the isolated assessment job. |
 | Project environment variable | `PR_STEWARD_UPSTREAM_APP_ID` | GitHub App used to read and respond to the upstream PR. |
 | Project environment secret | `PR_STEWARD_UPSTREAM_APP_PRIVATE_KEY` | Signs short-lived upstream installation tokens. Configure Contents, Checks, Commit statuses and Issues read, Pull requests and Actions write. The App posts replies and handoffs under its bot account. |
 | Project environment secret | `PR_STEWARD_FORK_PUSH_SSH_PRIVATE_KEY` | Pushes the fix to the original branch. The matching write-enabled deploy key belongs to the contributor's fork. |
+
+To change the model or reasoning effort for new runs, edit the repository variables under **Settings → Secrets and variables → Actions → Variables**. An unset variable uses the corresponding Codex default.
 
 For another upstream, create its own profile and environment with the same three project setting names. Install the App on the new upstream and register a dedicated deploy key on its feature fork. The repository-level OpenAI key is shared.
 

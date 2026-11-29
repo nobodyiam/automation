@@ -114,6 +114,8 @@ jobs:
         uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1
         with:
           openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          model: ${{ vars.PR_STEWARD_MODEL }}
+          effort: ${{ vars.PR_STEWARD_REASONING_EFFORT }}
           prompt-file: ${{ runner.temp }}/steward/prompt.md
           output-file: ${{ runner.temp }}/steward/plan.json
           output-schema-file: ${{ github.workspace }}/automations/pr-steward/plan.schema.json
