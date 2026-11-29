@@ -116,20 +116,27 @@ def identify(api, run):
     # For non-push events GitHub can append @refs/... to the path.
     path = run["path"].split("@", 1)[0]
     if path == RELAY:
-        if (run["conclusion"] != "success" or run["event"] not in REVIEWS | {"check_run", "pull_request"}
+        if (run["conclusion"] != "success" or run["event"] not in REVIEWS | {"check_run", "pull_request", "pull_request_target"}
                 or run["workflow_id"] != api.get("actions/workflows/pr-event-signal.yml")["id"]):
             return None
         match = re.fullmatch(r"PR event (\d+) (\d+)", run["display_title"])
         if not match:
             return None
         number, object_id = map(int, match.groups())
-        if run["event"] == "pull_request":
+        if run["event"] in {"pull_request", "pull_request_target"}:
             if not number or object_id:
                 return None
             pr = api.get(f"pulls/{number}")
             ticket = destination(pr)
-            if (not ticket or pr["draft"] or (run.get("head_repository") or {}).get("full_name") != FORK
-                    or (run["head_sha"], run["head_branch"]) != (ticket["head"], ticket["ref"])):
+            head_repo = (run.get("head_repository") or {}).get("full_name")
+            if not ticket or pr["draft"] or (run["pull_requests"] and number not in linked_pulls(run)):
+                return None
+            if run["event"] == "pull_request_target":
+                # The base-controlled relay supplies the PR number. Its run can
+                # describe the base commit, so refresh readiness at the live PR head.
+                if head_repo not in {BASE, FORK} or (head_repo == FORK and run["head_branch"] != ticket["ref"]):
+                    return None
+            elif head_repo != FORK or (run["head_sha"], run["head_branch"]) != (ticket["head"], ticket["ref"]):
                 return None
             return pr, ticket, {"kind": "status", "id": f"ready-for-review-{run['id']}"}
         if run["event"] == "check_run":

@@ -239,6 +239,25 @@ class Events(unittest.TestCase):
         self.api.pr["draft"] = True
         self.assertIsNone(events.identify(self.api, r))
 
+    def test_target_ready_signal_reads_the_live_fork_pr_even_with_a_base_sha(self):
+        run = dict(signal(), event="pull_request_target", display_title="PR event 7 0",
+                   head_repository={"full_name": BASE}, head_branch="master", head_sha=BASE_SHA)
+        for context in (run, dict(run, head_repository={"full_name": FORK}, head_branch="docs/guide", head_sha=HEAD)):
+            _, ticket, event = events.identify(self.api, context)
+            self.assertEqual(HEAD, ticket["head"])
+            self.assertEqual({"kind": "status", "id": "ready-for-review-11"}, event)
+        for change in (dict(workflow_id=999), dict(display_title="PR event 7 21"),
+                       dict(head_repository={"full_name": "another/fork"}),
+                       dict(head_repository={"full_name": FORK}, head_branch="unrelated"),
+                       dict(pull_requests=[{"number": 8, "url": f"https://api.github.com/repos/{BASE}/pulls/8"}])):
+            with self.subTest(change=change):
+                self.assertIsNone(events.identify(self.api, dict(run, **change)))
+        self.api.pr["draft"] = True
+        self.assertIsNone(events.identify(self.api, run))
+        self.api.pr["draft"] = False
+        self.api.pr["head"]["repo"]["full_name"] = "another/fork"
+        self.assertIsNone(events.identify(self.api, run))
+
     def test_external_check_wakes_only_the_current_head(self):
         run = dict(signal(), event="check_run", display_title="PR event 0 81")
         check = {"id": 81, "status": "completed", "app": {"slug": "coderabbitai"}, "head_sha": HEAD}
@@ -264,6 +283,16 @@ class Handling(unittest.TestCase):
 
     def prepare(self, final=False):
         steward.prepare(self.api, signal(), final, self.folder)
+
+    def test_conflicted_ready_transition_creates_a_decision_for_the_live_head(self):
+        run = dict(signal(), event="pull_request_target", display_title="PR event 7 0",
+                   head_repository={"full_name": BASE}, head_branch="master", head_sha=BASE_SHA)
+        state = self.api.graphql("")["repository"]["pullRequest"]
+        state["mergeable"] = "CONFLICTING"
+        with patch.object(self.api, "graphql", return_value={"repository": {"pullRequest": state}}):
+            steward.prepare(self.api, run, False, self.folder)
+            self.assertEqual("decision", steward.read(self.folder / "plan.json")["action"])
+            self.assertEqual(HEAD, steward.read(self.folder / "ticket.json")["head"])
 
     def publish(self, action, text="", edits=None, subject="", final=False):
         steward.save(self.folder / "plan.json", dict(action=action, text=text, edits=edits or [], subject=subject))
