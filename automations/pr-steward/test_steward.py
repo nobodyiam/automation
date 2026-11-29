@@ -292,10 +292,13 @@ class Handling(unittest.TestCase):
         self.addCleanup(stack.close)
         self.receiver = GitHubFixture()
         self.receiver_client = stack.enter_context(patch("steward.GitHub", return_value=self.receiver))
+        self.receiver_client.side_effect = lambda repo, token: (self.api if (repo, token) == (BASE, "resolver-token")
+                                                               else self.receiver_client.return_value)
         self.folder = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         stack.enter_context(patch.dict(os.environ, {"GITHUB_OUTPUT": str(self.folder / "output"),
                                                    "FORK_DEPLOY_KEY": "fixture", "CONTROLLER_ACTIONS_TOKEN": "controller-token",
-                                                   "CONTROLLER_DEFAULT_BRANCH": "trunk", "PR_STEWARD_BOT_LOGIN": WRITER}))
+                                                   "CONTROLLER_DEFAULT_BRANCH": "trunk", "PR_STEWARD_BOT_LOGIN": WRITER,
+                                                   "THREAD_RESOLUTION_TOKEN": "resolver-token"}))
 
     def prepare(self, final=False):
         steward.prepare(self.api, signal(), final, self.folder)
@@ -479,7 +482,7 @@ class Handling(unittest.TestCase):
         self.assertEqual(1, len(self.api.issue_comments))
         self.prepare(final=True)
         self.publish("ready", "Both fixes verified.", final=True, thread_fixes=fixes[1:])
-        self.assertEqual(["pulls/7/comments/21/replies", "resolve", "pulls/7/comments/22/replies", "resolve",
+        self.assertEqual(["pulls/7/comments/21/replies", "pulls/7/comments/22/replies", "resolve", "resolve",
                           "issues/7/comments"], [path for path, _ in self.api.writes])
         self.assertIn(f"https://github.com/{FORK}/commit/{HEAD}", self.api.review_comments[-1]["body"])
         self.assertIn(f"@{AUTHOR}", self.api.issue_comments[-1]["body"])
@@ -511,6 +514,17 @@ class Handling(unittest.TestCase):
         self.assertFalse(self.api.threads[0]["isResolved"])
         self.assertFalse(self.api.issue_comments)
         self.assertEqual(1, len(self.receiver.writes))
+
+    @patch("steward.ready_checks", return_value=True)
+    def test_without_resolution_permission_links_are_posted_once_and_no_final_notice_is_sent(self, checks):
+        self.api.pr_commits = [{"sha": HEAD, "commit": {"message": "fix: clarify the guide"}}]
+        with patch.dict(os.environ, {"THREAD_RESOLUTION_TOKEN": ""}):
+            for _ in range(2):
+                self.prepare(final=True)
+                self.publish("ready", "Reviewed.", final=True,
+                             thread_fixes=[dict(thread_id=21, commits=[HEAD], text="Fixed.")])
+        self.assertEqual(["pulls/7/comments/21/replies"], [path for path, _ in self.api.writes])
+        self.assertFalse(self.api.threads[0]["isResolved"])
 
     def test_checks_started_by_a_reply_defer_only_the_final_notification(self):
         self.api.pr_commits = [{"sha": HEAD, "commit": {"message": "fix: clarify the guide"}}]

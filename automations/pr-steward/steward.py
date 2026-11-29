@@ -337,21 +337,28 @@ def publish_ready(api, run, ticket, expected, plan, threads, discussion, replies
             text = f"@{AUTHOR} Ready for a maintainer's final review at {head[:10]}. {summary}"
             note(api, number, {}, text + "\n\n" + marker("ready-" + head + digest), ready_receipt(head, discussion, inline))
             return True
-        thread = remaining[0]
-        root = thread["id"]
-        body, receipt = replies[root]
-        answers = [c for c in inline if c.get("in_reply_to_id") == root]
-        if not was_sent(answers, receipt):
+        for thread in remaining:
+            root = thread["id"]
+            body, receipt = replies[root]
+            answers = [c for c in inline if c.get("in_reply_to_id") == root]
+            if was_sent(answers, receipt):
+                continue
             if root in posted:
                 raise RuntimeError("GitHub has not confirmed the thread reply")
             api.post(f"pulls/{number}/comments/{root}/replies", {"body": body})
             posted.add(root)
-            continue
-        result = api.graphql("""mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){
-            thread{id isResolved}}}""", id=thread["node_id"])["resolveReviewThread"]["thread"]
-        if result["id"] != thread["node_id"] or not result["isResolved"]:
-            raise RuntimeError("GitHub has not confirmed thread resolution")
-        resolved.add(root)
+            break
+        else:
+            resolver = os.environ.get("THREAD_RESOLUTION_TOKEN")
+            if not resolver:
+                print("Verified fixes published. Thread resolution is awaiting project permission.")
+                return True
+            thread = remaining[0]
+            result = GitHub(api.repo, resolver).graphql("""mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){
+                thread{id isResolved}}}""", id=thread["node_id"])["resolveReviewThread"]["thread"]
+            if result["id"] != thread["node_id"] or not result["isResolved"]:
+                raise RuntimeError("GitHub has not confirmed thread resolution")
+            resolved.add(thread["id"])
 
 
 def publish(api, run, final_only, attempt, folder):
