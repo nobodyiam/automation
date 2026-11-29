@@ -29,12 +29,13 @@ The workflow runs on the default branch of this automation repository. Upstream 
 | Controller repository variable | `PR_STEWARD_REASONING_EFFORT` | Codex reasoning effort for those assessments. Choose a level supported by the selected model. |
 | Controller repository secret | `OPENAI_API_KEY` | Calls Codex in the isolated assessment job. |
 | Project environment variable | `PR_STEWARD_UPSTREAM_APP_ID` | GitHub App used to read and respond to the upstream PR. |
+| Project environment variable | `PR_STEWARD_AUTO_RESOLVE` | Set to `true` after granting the installed App Contents write on the upstream. Only final assessments with verified fixing commits request a separate short-lived token for GitHub's thread-resolution mutation. With this setting off, Steward posts the verified commit links and waits for someone to resolve the threads before sending a final notice. |
 | Project environment secret | `PR_STEWARD_UPSTREAM_APP_PRIVATE_KEY` | Signs short-lived upstream installation tokens. Configure Contents, Checks, Commit statuses and Issues read, Pull requests and Actions write. The App posts replies and handoffs under its bot account. |
 | Project environment secret | `PR_STEWARD_FORK_PUSH_SSH_PRIVATE_KEY` | Pushes the fix to the original branch. The matching write-enabled deploy key belongs to the contributor's fork. |
 
 To change the model or reasoning effort for new runs, edit the repository variables under **Settings → Secrets and variables → Actions → Variables**. An unset variable uses the corresponding Codex default.
 
-For another upstream, create its own profile and environment with the same three project setting names. Install the App on the new upstream and register a dedicated deploy key on its feature fork. The repository-level OpenAI key is shared.
+For another upstream, create its own profile and environment with the project settings above. Install the App on the new upstream and register a dedicated deploy key on its feature fork. The repository-level OpenAI key is shared.
 
 The Actions title includes the original run ID and retry number. The routing job logs the event and workflow path. Separate comments and failed CI attempts queue independently on the same PR. The publisher verifies the latest head and discussion. Bot-authored receipts and commit trailers identify previously applied replies and fixes. A silent skip has a private seven-day receipt scoped to the assessed head, event, discussion and controller version. An edit or a new head can therefore get a new assessment. Background readiness failures stay in Actions. Repeated processing failures for actionable feedback produce one public handoff per PR, failing stage and deployed controller version.
 
