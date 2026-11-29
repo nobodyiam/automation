@@ -16,6 +16,7 @@
 
 """Assess one GitHub event and publish only a result verified against the live PR."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -93,8 +94,84 @@ def previous_fixes(api, number, event):
     return seen, rounds
 
 
-def prepare(api, run, final_only, folder, attempt=0):
+def current_event(api, run):
     current = identify(api, run)
+    expected = os.environ.get("VERIFIED_PR")
+    if current and expected and str(current[1]["number"]) != expected:
+        return None
+    return current
+
+
+def route(api, run, final_only):
+    print(f"Upstream run {run['id']}: {run['event']} {run['path']} ({run['conclusion']}).")
+    current = identify(api, run)
+    if not current:
+        print("No matching open PR or feedback for this project.")
+        return
+    pr, ticket, event = current
+    if final_only or event["kind"] == "status":
+        if pr["draft"]:
+            print(f"PR #{ticket['number']} is a draft; no readiness check needed.")
+            return
+        # Public branch metadata can lag a completion. Only suppress a known
+        # pending rollup at this head; unknown data still goes to the worker.
+        owner, repo = BASE.split("/")
+        query = """query($owner:String!,$repo:String!,$pr:Int!) {
+          repository(owner:$owner,name:$repo) { pullRequest(number:$pr) {
+            headRefOid mergeable commits(last:1) { nodes { commit { oid statusCheckRollup { state } } } }
+          } }
+        }"""
+        try:
+            state = api.graphql(query, owner=owner, repo=repo, pr=ticket["number"])["repository"]["pullRequest"]
+            commits = state["commits"]["nodes"]
+            commit = commits[0]["commit"] if commits else {}
+            if (commit.get("oid") == state["headRefOid"] == ticket["head"]
+                    and state["mergeable"] != "CONFLICTING"
+                    and (commit.get("statusCheckRollup") or {}).get("state") in {"PENDING", "EXPECTED"}):
+                print(f"PR #{ticket['number']} still has pending checks.")
+                return
+        except (subprocess.SubprocessError, OSError, ValueError, RuntimeError):
+            print("Rollup unavailable; handing readiness to the worker.")
+        reason = "readiness"
+    elif event["kind"] == "ci" or trusted_reviewer(event):
+        reason = event["kind"]
+    else:
+        return
+    output("number", ticket["number"])
+    output("reason", reason)
+
+
+def skip_key(ticket):
+    # Each receipt describes a silent assessment of this exact code and discussion.
+    state = [os.environ.get("GITHUB_SHA"), BASE, ticket["number"], ticket["head"], ticket["base"],
+             ticket["base_ref"], ticket["event"], ticket["discussion"], ticket["final"]]
+    return "steward-skip-" + hashlib.sha256(json.dumps(state).encode()).hexdigest()
+
+
+def already_skipped(ticket):
+    token = os.environ.get("RECEIPT_READ_TOKEN")
+    if not token:
+        return False
+    controller = GitHub(CONTROLLER, token)
+    name = skip_key(ticket)
+    try:
+        artifacts = controller.get(f"actions/artifacts?name={name}&per_page=100")["artifacts"]
+        for artifact in artifacts:
+            run = artifact.get("workflow_run") or {}
+            if (artifact["expired"] or artifact["name"] != name or run.get("head_sha") != os.environ["GITHUB_SHA"]
+                    or run.get("head_branch") != os.environ["CONTROLLER_DEFAULT_BRANCH"]):
+                continue
+            origin = controller.get(f"actions/runs/{run['id']}")
+            if (origin["event"] == "workflow_dispatch" and origin["conclusion"] == "success"
+                    and origin["path"].split("@")[0] == ".github/workflows/pr-steward.yml"):
+                return True
+    except (subprocess.SubprocessError, OSError, ValueError):
+        print("Skip receipt unavailable; checking the feedback again.")
+    return False
+
+
+def prepare(api, run, final_only, folder, attempt=0):
+    current = current_event(api, run)
     if not current:
         return
     pr, ticket, event = current
@@ -129,11 +206,11 @@ def prepare(api, run, final_only, folder, attempt=0):
             if thread is None:
                 plan = simple("skip")
             elif was_sent(inline, marker(event["id"])):
-                plan = simple("skip")
+                return
         if was_sent(comments, marker(event["id"])):
-            plan = simple("skip")
+            return
         if plan is None and previous_fixes(api, number, event)[0]:
-            plan = simple("skip")
+            return
 
     if plan and plan["action"] == "skip" and final:
         return
@@ -141,6 +218,9 @@ def prepare(api, run, final_only, folder, attempt=0):
     ticket["event"] = event["id"]
     ticket["final"] = final
     if plan is None:
+        if not attempt and already_skipped(ticket):
+            print("An identical assessment already skipped this feedback.")
+            return
         comparison = api.get(f"compare/{ticket['base']}...{ticket['head']}?per_page=1")
         ticket["merge_base"] = comparison["merge_base_commit"]["sha"]
         evidence = {"task": "final review" if final else "respond to feedback",
@@ -199,7 +279,7 @@ def fix(api, ticket, event, merge_base, plan):
 
 def publish(api, run, final_only, attempt, folder):
     expected, plan = read(folder / "ticket.json"), read(folder / "plan.json")
-    current = identify(api, run)
+    current = current_event(api, run)
     if not current:
         return
     pr, ticket, event = current
@@ -213,14 +293,15 @@ def publish(api, run, final_only, attempt, folder):
         return
     if final and pr["draft"]:
         return
-    if event["kind"] == "pull_request_review_comment" or plan["action"] in {"ready", "fix", "decision", "reply"}:
+    if event["kind"] == "pull_request_review_comment" or plan["action"] in {"ready", "fix", "decision", "reply", "skip"}:
         state, threads = review_state(api, ticket)
         if not state:
             reassess(api, run, ticket, event, final_only, attempt)
             return
         if not final and "root" in event and not any(t["id"] == event["root"] for t in threads):
             # A maintainer can answer and resolve the thread while this job is running.
-            dispatch(run, True, 0)
+            if not pr["draft"] and ready_checks(api, ticket, state):
+                dispatch(run, True, 0)
             return
         reviews = api.list(f"pulls/{number}/reviews?per_page=100")
         inline = api.list(f"pulls/{number}/comments?per_page=100")
@@ -278,22 +359,33 @@ def publish(api, run, final_only, attempt, folder):
         note(api, number, event, prefix + safe_text(plan), receipt, inline)
     elif action != "skip":
         raise ValueError("The proposed action does not apply to this event")
-    if not final and action in {"reply", "skip"}:
+    if (not final and not pr["draft"] and action in {"reply", "skip"}
+            and ready_checks(api, ticket, state)):
         # This may be the final review after CI already passed.
         dispatch(run, True, 0)
+    if action == "skip" and "merge_base" in expected and expected["discussion"] == digest:
+        output("skip_receipt", skip_key(expected))
 
 
 def recover(api, run, final_only, attempt):
-    current = identify(api, run)
+    current = current_event(api, run)
     if not current:
         return
-    _, ticket, event = current
+    pr, ticket, event = current
+    if final_only or event["kind"] == "status":
+        if not pr["draft"] and attempt == 0:
+            dispatch(run, final_only, 1)
+        # A failed background readiness check is visible in private Actions.
+        # Subsequent review and CI events also recheck the current head.
+        return
+    stage = os.environ.get("FAILURE_STAGE", "process")
+    receipt = marker("workflow-error-" + os.environ.get("GITHUB_SHA", "") + "-" + stage)
     if attempt == 0:
         dispatch(run, final_only, 1)
     else:
         url = f"https://github.com/{CONTROLLER}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
-        note(api, ticket["number"], event, f"@{AUTHOR} PR Steward needs help after a retry. "
-             f"Please check the [workflow run]({url}).", marker("error-" + event["id"]))
+        note(api, ticket["number"], event, f"@{AUTHOR} PR Steward's {stage} step failed twice. "
+             f"See the [workflow run]({url}) for the automation error.", receipt)
 
 
 if __name__ == "__main__":
@@ -302,6 +394,17 @@ if __name__ == "__main__":
     folder.mkdir(exist_ok=True)
     if sys.argv[1] == "fetch-evidence":
         fetch_evidence(BASE, read(folder / "ticket.json"), folder / "source.git")
+        sys.exit(0)
+    if sys.argv[1] == "route":
+        for attempt_number in range(2):
+            try:
+                run, final_only, _ = load_run(api)
+                route(api, run, final_only)
+                break
+            except (subprocess.SubprocessError, OSError, RuntimeError):
+                if attempt_number:
+                    raise
+                print("Retrying the read-only event lookup in this job.")
         sys.exit(0)
     run, final_only, attempt = load_run(api)
     if sys.argv[1] == "prepare":

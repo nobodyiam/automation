@@ -8,7 +8,7 @@ PR Steward receives review and CI events from registered repositories. It checks
 
 The workflow runs on the default branch of this automation repository. Upstream PRs, the contributor's feature branches, and the controller can all have different default branches.
 
-- [The workflow](.github/workflows/pr-steward.yml) selects a project, gathers evidence, runs Codex in a separate job, and publishes validated results.
+- [The workflow](.github/workflows/pr-steward.yml) identifies the project and PR, and drops draft or pending readiness signals. Eligible work enters a queue for that PR. [The processing workflow](.github/workflows/pr-steward-handle.yml) gathers evidence, runs Codex in a separate job and publishes validated results.
 - [The worker](automations/pr-steward) verifies source runs, current commits, review threads and required checks. Retries come back to this repository.
 - [Apollo's policy](projects/apolloconfig/apollo/policy.json) configures the fork and CI checks. Every open Apollo PR authored by the controller owner from that owner's Apollo fork qualifies, including drafts. No enrollment label, PR count, file type or diff size determines admission.
 - [Apollo's review instructions](projects/apolloconfig/apollo/prompt.md) ask Codex to assess each review comment against the current head. It can inspect the entire diff, including renames, deletions and binary entries. For a verified fix, the publisher applies exact replacements to existing changed text files on the original feature branch. A decision or an edit the publisher cannot verify goes to the maintainer. Drafts can receive fixes and replies. The final ready notice goes only to a non-draft PR, and a human retains approval and merge.
@@ -16,7 +16,7 @@ The workflow runs on the default branch of this automation repository. Upstream 
 ### Connecting a project
 
 1. Add `projects/OWNER/REPO/policy.json` and `prompt.md`. The policy selects the project's protected environment, fork and required checks. The receiver checks the actual upstream PR before assessing or publishing feedback.
-2. Enable the event forwarder in the upstream repository and add the controller as a receiving repository in its `PR_EVENT_SUBSCRIPTIONS` Actions variable. Each receiver gets every supported event. The trusted receiver filters by project, open PR, author and source fork.
+2. Enable the event forwarder in the upstream repository and add the controller as a receiving repository in its `PR_EVENT_SUBSCRIPTIONS` Actions variable. Receivers get every supported event by default. Apollo lists this controller in the optional upstream variable `PR_EVENT_COALESCE_CI_FOR` to group terminal CI signals and omit intermediate successes. The trusted receiver filters by project, open PR, author and source fork.
 3. Configure the following settings. Restrict the upstream forwarding environment to its default branch and the controller project environment to this repository's default branch.
 
 | Location | Setting | Used for |
@@ -31,6 +31,8 @@ The workflow runs on the default branch of this automation repository. Upstream 
 
 For another upstream, create its own profile and environment with the same three project setting names. Install the App on the new upstream and register a dedicated deploy key on its feature fork. The repository-level OpenAI key is shared.
 
-For a receipt check, dispatch `pr-steward.yml` with the upstream repository name and a real completed source run ID. `select` records receipt. For an enabled project, `prepare` verifies the original event. `assess` and `publish` run only when the event qualifies. When rotating credentials, set the replacements, verify dispatch, App authentication and fork push access, then revoke the replaced credentials at their issuers.
+The Actions title includes the original run ID and retry number. The routing job logs the event and workflow path. Separate comments and failed CI attempts queue independently on the same PR. The publisher verifies the latest head and discussion. Bot-authored receipts and commit trailers identify previously applied replies and fixes. A silent skip has a private seven-day receipt scoped to the assessed head, event, discussion and controller version. An edit or a new head can therefore get a new assessment. Background readiness failures stay in Actions. Repeated processing failures for actionable feedback produce one public handoff per PR, failing stage and deployed controller version.
+
+For a receipt check, dispatch `pr-steward.yml` with the upstream repository name and a real completed source run ID. `select` records receipt. For an enabled project, `route` verifies the original event and the worker rechecks the PR before acting. `assess` and `publish` run only when the event qualifies. When rotating credentials, set the replacements, verify dispatch, App authentication and fork push access, then revoke the replaced credentials at their issuers.
 
 Run `python3 -m unittest discover -s automations/pr-steward -v` to test project selection, event handling and publication.

@@ -116,13 +116,22 @@ def identify(api, run):
     # For non-push events GitHub can append @refs/... to the path.
     path = run["path"].split("@", 1)[0]
     if path == RELAY:
-        if (run["conclusion"] != "success" or run["event"] not in REVIEWS | {"check_run"}
+        if (run["conclusion"] != "success" or run["event"] not in REVIEWS | {"check_run", "pull_request"}
                 or run["workflow_id"] != api.get("actions/workflows/pr-event-signal.yml")["id"]):
             return None
         match = re.fullmatch(r"PR event (\d+) (\d+)", run["display_title"])
         if not match:
             return None
         number, object_id = map(int, match.groups())
+        if run["event"] == "pull_request":
+            if not number or object_id:
+                return None
+            pr = api.get(f"pulls/{number}")
+            ticket = destination(pr)
+            if (not ticket or pr["draft"] or (run.get("head_repository") or {}).get("full_name") != FORK
+                    or (run["head_sha"], run["head_branch"]) != (ticket["head"], ticket["ref"])):
+                return None
+            return pr, ticket, {"kind": "status", "id": f"ready-for-review-{run['id']}"}
         if run["event"] == "check_run":
             # App check runs can finish after the last GitHub-hosted CI workflow.
             # A fork check may have an empty pull_requests array.
@@ -156,7 +165,11 @@ def identify(api, run):
         # and verify its PR and actor before using it as feedback.
         event = review_event(api, run, pr, object_id)
     else:
-        if (path not in {f".github/workflows/{name}.yml" for name in CI_FILES}
+        registered = path in {f".github/workflows/{name}.yml" for name in CI_FILES}
+        status_only = (run["event"] in {"pull_request", "pull_request_target", "issue_comment"}
+                       and run["conclusion"] in {"success", "neutral", "skipped"}
+                       and re.fullmatch(r"\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml", path))
+        if (not (registered or status_only)
                 or run["event"] not in {"pull_request", "pull_request_target", "issue_comment"}
                 or run["conclusion"] not in TERMINAL_FAILURE | {"success", "neutral", "skipped"}
                 or run["workflow_id"] != api.get("actions/workflows/" + path.rsplit("/", 1)[1])["id"]):
