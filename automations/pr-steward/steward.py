@@ -30,7 +30,7 @@ from github_io import GitHub, InvalidReplacement, UnpublishableEdit, fetch_evide
 from project import dispatch_input
 from review import (
     awaiting_decision, ci_evidence, conversation, decision_tag, discussion_digest, existing_clean_review,
-    marker, ready_checks, ready_receipt, review_in_progress, review_state, safe_text,
+    inline_digest, marker, ready_checks, ready_receipt, review_in_progress, review_state, safe_text, thread_fix_tag,
     trusted_reviewer, was_sent,
 )
 
@@ -196,7 +196,9 @@ def prepare(api, run, final_only, folder, attempt=0):
             plan = simple("skip")
         elif review["mergeable"] == "CONFLICTING":
             plan = simple("decision", f"The PR conflicts with {pr['base']['ref']}. Please decide how to reconcile the branches.")
-        elif was_sent(comments, marker("ready-" + ticket["head"] + digest)) or not ready_checks(api, ticket, review):
+        elif ((not threads and was_sent(comments, marker("ready-" + ticket["head"] + digest))
+               and was_sent(comments, ready_receipt(ticket["head"], discussion, inline)))
+              or not ready_checks(api, ticket, review)):
             plan = simple("skip")
         elif not threads and not discussion and existing_clean_review(ticket, comments, reviews):
             plan = simple("ready", "The required checks passed and an independent review found no outstanding findings.")
@@ -227,6 +229,14 @@ def prepare(api, run, final_only, folder, attempt=0):
                     "head": ticket["head"], "merge_base": ticket["merge_base"], "title": pr["title"],
                     "description": pr["body"] or "", "feedback": None if final else event,
                     "unresolved_threads": threads, "conversation_and_reviews": discussion}
+        if final and threads:
+            commits = api.list(f"pulls/{number}/commits?per_page=100")
+            evidence["pr_commits"] = [{"sha": c["sha"], "message": c["commit"]["message"]} for c in commits]
+            ticket["review_commits"] = [c["sha"] for c in commits]
+            roots = {t["id"] for t in threads}
+            evidence["thread_replies"] = [{"thread": c["in_reply_to_id"], "author": c["user"]["login"], "body": c["body"]}
+                                          for c in inline if c.get("in_reply_to_id") in roots]
+            ticket["inline_digest"] = inline_digest(inline, ticket["head"])
         if attempt:
             evidence["reassessment"] = "Recheck the current discussion and verify each replacement has exactly one match at this head."
         if not final and event["kind"] == "ci":
@@ -275,6 +285,73 @@ def fix(api, ticket, event, merge_base, plan):
     if destination(api.get(f"pulls/{number}")) != ticket:
         raise ValueError("PR changed during publication")
     push_fork(api, ticket, merge_base, plan["edits"], title + "\n\n" + trailer, os.environ["FORK_DEPLOY_KEY"])
+
+
+def resolution_replies(plan, threads, expected, repo):
+    allowed = set(expected.get("review_commits", []))
+    replies = {}
+    for fix in plan.get("thread_fixes", []):
+        root, commits = fix["thread_id"], fix["commits"]
+        if (root in replies or not commits or len(set(commits)) != len(commits)
+                or not all(re.fullmatch(r"[0-9a-f]{40}", sha) and sha in allowed for sha in commits)):
+            raise ValueError("Cannot verify the fixing commits")
+        text = safe_text(fix)
+        links = ", ".join(f"[{sha[:10]}](https://github.com/{repo}/commit/{sha})" for sha in commits)
+        receipt = marker(f"thread-fix-{root}-" + "-".join(sorted(commits)))
+        replies[root] = (f"{text}\n\n{links}\n\n{thread_fix_tag(expected['head'])}\n{receipt}", receipt)
+    if replies.keys() != {t["id"] for t in threads}:
+        raise ValueError("Every open thread needs verified fixing commits")
+    return replies
+
+
+def publish_ready(api, run, ticket, expected, plan, threads, discussion, replies):
+    """Recheck before each write. Authenticated thread receipts survive interrupted runs."""
+    summary = safe_text(plan)
+    number, head = ticket["number"], ticket["head"]
+    original = {t["id"]: t["node_id"] for t in threads}
+    posted, resolved = set(), set()
+    while True:
+        pr = api.get(f"pulls/{number}")
+        if destination(pr) != ticket or pr["draft"]:
+            return False
+        state, remaining = review_state(api, ticket)
+        if (not state or any(original.get(t["id"]) != t["node_id"] or t["id"] in resolved for t in remaining)):
+            return False
+        inline = api.list(f"pulls/{number}/comments?per_page=100")
+        reviews = api.list(f"pulls/{number}/reviews?per_page=100")
+        comments = comments_for(api, number)
+        if (conversation(comments, reviews, inline) != discussion or
+                ("inline_digest" in expected and inline_digest(inline, head) != expected["inline_digest"])):
+            return False
+        if awaiting_decision(discussion, head) or state["reviewDecision"] == "CHANGES_REQUESTED":
+            return True
+        # Our inline replies can start new checks. Finish recording verified fixes,
+        # then check the complete rollup again before notifying the maintainer.
+        if not remaining or not (posted or resolved):
+            if review_in_progress(head, comments) or not ready_checks(api, ticket, state):
+                if resolved:
+                    dispatch(run, True, 0)
+                return True
+        if not remaining:
+            digest = discussion_digest([], discussion)
+            text = f"@{AUTHOR} Ready for a maintainer's final review at {head[:10]}. {summary}"
+            note(api, number, {}, text + "\n\n" + marker("ready-" + head + digest), ready_receipt(head, discussion, inline))
+            return True
+        thread = remaining[0]
+        root = thread["id"]
+        body, receipt = replies[root]
+        answers = [c for c in inline if c.get("in_reply_to_id") == root]
+        if not was_sent(answers, receipt):
+            if root in posted:
+                raise RuntimeError("GitHub has not confirmed the thread reply")
+            api.post(f"pulls/{number}/comments/{root}/replies", {"body": body})
+            posted.add(root)
+            continue
+        result = api.graphql("""mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){
+            thread{id isResolved}}}""", id=thread["node_id"])["resolveReviewThread"]["thread"]
+        if result["id"] != thread["node_id"] or not result["isResolved"]:
+            raise RuntimeError("GitHub has not confirmed thread resolution")
+        resolved.add(root)
 
 
 def publish(api, run, final_only, attempt, folder):
@@ -342,11 +419,18 @@ def publish(api, run, final_only, attempt, folder):
             note(api, number, event, f"@{AUTHOR} The CI infrastructure still failed after a retry. " + event["url"], receipt)
         return
     if action == "ready" and final:
-        if (not awaiting_decision(discussion, ticket["head"]) and not review_in_progress(ticket["head"], comments)
-                and ready_checks(api, ticket, state)):
-            text = f"@{AUTHOR} Ready for a maintainer's final review at {ticket['head'][:10]}. " + safe_text(plan)
-            note(api, number, event, text + "\n\n" + marker("ready-" + ticket["head"] + digest),
-                 ready_receipt(ticket["head"], discussion))
+        try:
+            replies = resolution_replies(plan, threads, expected, ticket["repo"])
+        except ValueError:
+            if attempt == 0:
+                dispatch(run, True, 1)
+            else:
+                text = f"@{AUTHOR} Please confirm the fixing commits for the outstanding review threads."
+                note(api, number, event, text + "\n\n" + decision_tag(ticket["head"], discussion),
+                     marker("decision-" + ticket["head"] + digest))
+            return
+        if not publish_ready(api, run, ticket, expected, plan, threads, discussion, replies):
+            reassess(api, run, ticket, event, final_only, attempt)
         return
     if action == "decision":
         key = marker("decision-" + ticket["head"] + digest) if final else receipt

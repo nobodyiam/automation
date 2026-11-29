@@ -72,7 +72,7 @@ class GitHubFixture:
     def __init__(self):
         self.pr = pull()
         self.item = inline()
-        self.threads = [{"isResolved": False, "isOutdated": False, "path": "docs/guide.md",
+        self.threads = [{"id": "thread-21", "isResolved": False, "isOutdated": False, "path": "docs/guide.md",
                          "first": {"nodes": [{"databaseId": 21, "body": "Which value?",
                                               "author": {"login": "coderabbitai"}}]}, "last": {"nodes": []}}]
         self.issue_comments = []
@@ -100,6 +100,11 @@ class GitHubFixture:
                 "pulls/7/reviews": self.reviews}[path.split("?")[0]]
 
     def graphql(self, query, **kwargs):
+        if "resolveReviewThread(" in query:
+            thread = next(t for t in self.threads if t["id"] == kwargs["id"])
+            thread["isResolved"] = True
+            self.writes.append(("resolve", thread["id"]))
+            return {"resolveReviewThread": {"thread": {"id": thread["id"], "isResolved": True}}}
         return {"repository": {"pullRequest": {"headRefOid": self.pr["head"]["sha"],
                 "mergeable": "MERGEABLE", "isDraft": self.pr["draft"], "reviewDecision": "REVIEW_REQUIRED",
                 "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": self.threads}}}}
@@ -107,7 +112,8 @@ class GitHubFixture:
     def post(self, path, data):
         self.writes.append((path, data))
         if path.endswith("replies"):
-            self.review_comments.append({"user": {"login": WRITER, "type": "Bot"}, "body": data["body"]})
+            self.review_comments.append({"user": {"login": WRITER, "type": "Bot"}, "body": data["body"],
+                                         "in_reply_to_id": int(path.split("/")[-2])})
         if path == "issues/7/comments":
             self.issue_comments.append({"user": {"login": WRITER, "type": "Bot"}, "body": data["body"]})
 
@@ -304,8 +310,9 @@ class Handling(unittest.TestCase):
             self.assertEqual("decision", steward.read(self.folder / "plan.json")["action"])
             self.assertEqual(HEAD, steward.read(self.folder / "ticket.json")["head"])
 
-    def publish(self, action, text="", edits=None, subject="", final=False):
-        steward.save(self.folder / "plan.json", dict(action=action, text=text, edits=edits or [], subject=subject))
+    def publish(self, action, text="", edits=None, subject="", final=False, thread_fixes=()):
+        steward.save(self.folder / "plan.json", dict(action=action, text=text, edits=edits or [], subject=subject,
+                                                    thread_fixes=thread_fixes))
         steward.publish(self.api, signal(), final, 0, self.folder)
 
     def test_dispatch_binds_the_payload_to_the_configured_repositories_and_default_branch(self):
@@ -446,6 +453,78 @@ class Handling(unittest.TestCase):
         self.api.pr["draft"] = True
         steward.recover(self.api, signal(), True, 0)
         self.assertFalse(self.receiver.writes)
+
+    @patch("steward.ready_checks", return_value=True)
+    def test_thread_resolution_resumes_after_a_reply_and_supersedes_an_older_ready_notice(self, checks):
+        root = self.api.threads[0]
+        self.api.threads.append(dict(root, id="thread-22", first={"nodes": [dict(root["first"]["nodes"][0], databaseId=22)]}))
+        self.api.pr_commits = [{"sha": HEAD, "commit": {"message": "fix: update the guide"}}]
+        fixes = [dict(thread_id=i, commits=[HEAD], text="The guide now gives the correct value.") for i in (21, 22)]
+        ticket = events.destination(self.api.pr)
+        _, threads = review.review_state(self.api, ticket)
+        legacy = (f"@{AUTHOR} Ready for a maintainer's final review.\n" + review.ready_receipt(HEAD, [])
+                  + "\n" + review.marker("ready-" + HEAD + review.discussion_digest(threads, [])))
+        self.api.issue_comments.append({"user": {"login": WRITER, "type": "Bot"}, "body": legacy})
+        self.prepare(final=True)
+        evidence = steward.read(self.folder / "review.json")
+        self.assertEqual(HEAD, evidence["pr_commits"][0]["sha"])
+        original = self.api.graphql
+        def interrupt_second_resolution(query, **kwargs):
+            if "resolveReviewThread(" in query and kwargs["id"] == "thread-22":
+                raise RuntimeError("transport interrupted")
+            return original(query, **kwargs)
+        with patch.object(self.api, "graphql", side_effect=interrupt_second_resolution), self.assertRaises(RuntimeError):
+            self.publish("ready", "Both fixes verified.", final=True, thread_fixes=fixes)
+        self.assertEqual([True, False], [t["isResolved"] for t in self.api.threads])
+        self.assertEqual(1, len(self.api.issue_comments))
+        self.prepare(final=True)
+        self.publish("ready", "Both fixes verified.", final=True, thread_fixes=fixes[1:])
+        self.assertEqual(["pulls/7/comments/21/replies", "resolve", "pulls/7/comments/22/replies", "resolve",
+                          "issues/7/comments"], [path for path, _ in self.api.writes])
+        self.assertIn(f"https://github.com/{FORK}/commit/{HEAD}", self.api.review_comments[-1]["body"])
+        self.assertIn(f"@{AUTHOR}", self.api.issue_comments[-1]["body"])
+        (self.folder / "output").write_text("")
+        self.prepare(final=True)
+        self.assertEqual("", (self.folder / "output").read_text())
+
+    @patch("steward.ready_checks", return_value=True)
+    def test_unverified_or_missing_thread_attribution_cannot_publish(self, checks):
+        self.api.pr_commits = [{"sha": HEAD, "commit": {"message": "fix: clarify the guide"}}]
+        self.prepare(final=True)
+        for fixes in ([], [dict(thread_id=21, commits=[BASE_SHA], text="Fixed.")],
+                      [dict(thread_id=22, commits=[HEAD], text="Fixed.")]):
+            self.publish("ready", "Reviewed.", final=True, thread_fixes=fixes)
+            self.assertFalse(self.api.writes)
+            self.assertFalse(self.api.threads[0]["isResolved"])
+
+    @patch("steward.ready_checks", return_value=True)
+    def test_new_feedback_after_reply_stops_resolution_and_notification(self, checks):
+        self.api.pr_commits = [{"sha": HEAD, "commit": {"message": "fix: clarify the guide"}}]
+        self.prepare(final=True)
+        post = self.api.post
+        def new_feedback(path, data):
+            post(path, data)
+            self.api.review_comments.append(dict(inline(), id=123, in_reply_to_id=21, body="The other case still fails."))
+        with patch.object(self.api, "post", side_effect=new_feedback):
+            self.publish("ready", "Reviewed.", final=True,
+                         thread_fixes=[dict(thread_id=21, commits=[HEAD], text="Fixed.")])
+        self.assertFalse(self.api.threads[0]["isResolved"])
+        self.assertFalse(self.api.issue_comments)
+        self.assertEqual(1, len(self.receiver.writes))
+
+    def test_checks_started_by_a_reply_defer_only_the_final_notification(self):
+        self.api.pr_commits = [{"sha": HEAD, "commit": {"message": "fix: clarify the guide"}}]
+        with patch("steward.ready_checks", side_effect=[True, True, False]):
+            self.prepare(final=True)
+            self.publish("ready", "Reviewed.", final=True,
+                         thread_fixes=[dict(thread_id=21, commits=[HEAD], text="Fixed.")])
+        self.assertTrue(self.api.threads[0]["isResolved"])
+        self.assertFalse(self.api.issue_comments)
+        self.assertEqual(1, len(self.receiver.writes))
+        with patch("steward.ready_checks", return_value=True):
+            self.prepare(final=True)
+            self.publish("ready", "Reviewed.", final=True)
+        self.assertEqual(1, len(self.api.issue_comments))
 
     def test_ready_rechecks_current_threads_and_all_checks(self):
         self.api.threads = []
