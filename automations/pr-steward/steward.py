@@ -99,6 +99,9 @@ def prepare(api, run, final_only, folder, attempt=0):
         return
     pr, ticket, event = current
     number = ticket["number"]
+    final = final_only or event["kind"] == "status"
+    if final and pr["draft"]:
+        return
     trusted = event["kind"] in {"ci", "status"} or trusted_reviewer(event)
     if not trusted:
         return
@@ -110,11 +113,8 @@ def prepare(api, run, final_only, folder, attempt=0):
     inline = api.list(f"pulls/{number}/comments?per_page=100")
     discussion = conversation(comments, reviews, inline)
     digest = discussion_digest(threads, discussion)
-    final = final_only or event["kind"] == "status"
     plan = None
     if final:
-        if pr["draft"]:
-            return
         if awaiting_decision(discussion, ticket["head"]) or review_in_progress(ticket["head"], comments):
             plan = simple("skip")
         elif review["mergeable"] == "CONFLICTING":

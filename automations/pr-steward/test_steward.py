@@ -80,9 +80,12 @@ class GitHubFixture:
         self.writes = []
         self.pr_commits = []
         self.reviews = []
+        self.branch = {"commit": {"sha": BASE_SHA}, "protected": True,
+                       "protection": {"required_status_checks": {"contexts": []}}}
 
     def get(self, path):
-        values = {f"compare/{BASE_SHA}...{HEAD}?per_page=1": {"merge_base_commit": {"sha": BASE_SHA}},
+        values = {"branches/master": self.branch,
+                  f"compare/{BASE_SHA}...{HEAD}?per_page=1": {"merge_base_commit": {"sha": BASE_SHA}},
                   "actions/workflows/pr-event-signal.yml": {"id": 123},
                   "actions/workflows/build.yml": {"id": 42}, "pulls/7": self.pr,
                   "pulls/comments/21": self.item, "issues/comments/21": self.item,
@@ -99,7 +102,6 @@ class GitHubFixture:
     def graphql(self, query, **kwargs):
         return {"repository": {"pullRequest": {"headRefOid": self.pr["head"]["sha"],
                 "mergeable": "MERGEABLE", "isDraft": self.pr["draft"], "reviewDecision": "REVIEW_REQUIRED",
-                "baseRef": {"branchProtectionRule": {"requiredStatusCheckContexts": []}},
                 "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": self.threads}}}}
 
     def post(self, path, data):
@@ -488,9 +490,31 @@ class Handling(unittest.TestCase):
             self.publish("retry")
         self.assertEqual("issues/7/comments", self.api.writes[-1][0])
 
+    def test_review_feedback_uses_read_only_thread_fields_and_draft_status_skips_graphql(self):
+        with patch.object(self.api, "graphql", wraps=self.api.graphql) as read:
+            self.prepare()
+            self.assertNotIn("branchProtectionRule", read.call_args.args[0])
+            self.api.pr["draft"] = True
+            read.reset_mock()
+            self.prepare(final=True)
+            read.assert_not_called()
+
+    def test_ready_waits_if_required_contexts_are_unavailable_or_the_base_has_moved(self):
+        ticket = events.destination(self.api.pr)
+        state, _ = review.review_state(self.api, ticket)
+        items = [{"name": n, "conclusion": "SUCCESS"} for n in review.QUEUE_CHECKS]
+        rollup = json.dumps({"headRefOid": HEAD, "statusCheckRollup": items})
+        with patch("review.subprocess.check_output", return_value=rollup):
+            self.assertTrue(review.ready_checks(self.api, ticket, state))
+            self.api.branch["commit"]["sha"] = HEAD
+            self.assertFalse(review.ready_checks(self.api, ticket, state))
+            self.api.branch["commit"]["sha"] = BASE_SHA
+            self.api.branch.pop("protection")
+            self.assertFalse(review.ready_checks(self.api, ticket, state))
+
     def test_check_gate_includes_additional_branch_protection_contexts(self):
         ticket, state = events.destination(self.api.pr), review.review_state(self.api, events.destination(self.api.pr))[0]
-        state["baseRef"]["branchProtectionRule"]["requiredStatusCheckContexts"].append("extra")
+        self.api.branch["protection"]["required_status_checks"]["contexts"].append("extra")
         items = [{"name": n, "conclusion": "SUCCESS"} for n in review.QUEUE_CHECKS]
         def result(*args, **kwargs):
             return json.dumps({"headRefOid": HEAD, "statusCheckRollup": items})
