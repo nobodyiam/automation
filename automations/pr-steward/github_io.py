@@ -88,13 +88,15 @@ class InvalidReplacement(UnpublishableEdit):
 
 def fetch_evidence(repo, ticket, directory):
     """Make the complete PR diff and both trees readable, without checking out any PR files."""
-    revisions = [ticket["merge_base"], ticket["head"]]
+    history = ticket.get("review_commits", [])
+    revisions = list(dict.fromkeys([ticket["merge_base"], ticket["head"], *history]))
     if not all(re.fullmatch(r"[0-9a-f]{40}", oid) for oid in revisions):
         raise ValueError("Expected immutable Git object IDs")
     env = {"PATH": os.environ["PATH"], "HOME": str(directory.parent), "GIT_CONFIG_NOSYSTEM": "1",
            "GIT_TERMINAL_PROMPT": "0"}
     subprocess.run(["git", "init", "--bare", "-q", str(directory)], env=env, check=True)
-    subprocess.run(["git", "fetch", "--no-tags", "--depth=1", f"https://github.com/{repo}.git", *revisions],
+    depth = "--depth=2" if history else "--depth=1"
+    subprocess.run(["git", "fetch", "--no-tags", depth, f"https://github.com/{repo}.git", *revisions],
                    cwd=directory, env=env, check=True, timeout=180)
 
 

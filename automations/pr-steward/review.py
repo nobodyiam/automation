@@ -30,7 +30,7 @@ THREADS = """query($owner:String!,$repo:String!,$n:Int!,$after:String) {
     headRefOid isDraft reviewDecision mergeable
     reviewThreads(first:100,after:$after) {
       pageInfo {hasNextPage endCursor}
-      nodes { isResolved isOutdated path
+      nodes { id isResolved isOutdated path
         first:comments(first:1) { nodes { databaseId body author {login} } }
         last:comments(last:3) { nodes { body author {login} } }
       }
@@ -54,7 +54,7 @@ def review_state(api, ticket):
                 continue
             first = t["first"]["nodes"][0]
             unresolved.append({
-                "id": first["databaseId"], "path": t["path"], "outdated": t["isOutdated"],
+                "id": first["databaseId"], "node_id": t["id"], "path": t["path"], "outdated": t["isOutdated"],
                 "author": (first["author"] or {}).get("login"), "body": first["body"][:3000],
                 "last": [c["body"][:1000] for c in t["last"]["nodes"]],
             })
@@ -133,10 +133,25 @@ def discussion_digest(threads, discussion):
     return hashlib.sha256(json.dumps([threads, discussion], sort_keys=True).encode()).hexdigest()
 
 
-def ready_receipt(head, discussion):
+def thread_fix_tag(head):
+    return f"<!-- steward-thread-fix {head} -->"
+
+
+def inline_digest(inline, head):
+    # Publication adds its own replies. All other inline edits, including
+    # changes to older comments outside the GraphQL preview, invalidate the plan.
+    rows = [(c.get("id"), c.get("in_reply_to_id"), c["user"]["login"], c["body"]) for c in inline
+            if not (our_comment(c) and thread_fix_tag(head) in c["body"])]
+    return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
+
+
+def ready_receipt(head, discussion, inline=()):
     decisions = [item["id"] for item in discussion if item["steward"]
                  and f"<!-- steward-decision {head} " in item["body"]]
-    return marker(f"ready-notice-{head}-{decisions[-1] if decisions else 0}")
+    key = f"ready-notice-{head}-{decisions[-1] if decisions else 0}"
+    closed = sorted({c["in_reply_to_id"] for c in inline if c.get("in_reply_to_id")
+                     and our_comment(c) and thread_fix_tag(head) in c["body"]})
+    return marker(key + ("-threads-" + ",".join(map(str, closed)) if closed else ""))
 
 
 def codex_review(head, comments):
