@@ -121,7 +121,44 @@ def status_at_head(api, head, event_id):
     return pr, ticket, {"kind": "status", "id": event_id}
 
 
+def identify_webhook(api, event):
+    kind, object_id = event["event"], event.get("id")
+    if api.repo != BASE:
+        return None
+    if kind == "workflow_run":
+        run = api.get(f"actions/runs/{object_id}")
+        path = run["path"].split("@", 1)[0]
+        if (run["id"] != object_id or run["run_attempt"] != event["run_attempt"]
+                or path in {RELAY, ".github/workflows/pr-event-forward.yml"}):
+            return None
+        return identify(api, run)
+    if kind == "check_run":
+        check = api.get(f"check-runs/{object_id}")
+        if check["id"] == object_id and check["status"] == "completed" and check["app"]["slug"] != "github-actions":
+            return status_at_head(api, check["head_sha"], f"check-{object_id}")
+        return None
+    if kind == "status":
+        head = event["sha"]
+        statuses = api.list(f"commits/{head}/statuses?per_page=100")
+        if any(s["id"] == object_id and s["state"] in {"success", "error", "failure"} for s in statuses):
+            return status_at_head(api, head, f"commit-status-{object_id}")
+        return None
+    pr = api.get(f"pulls/{event['number']}")
+    ticket = destination(pr)
+    if not ticket or ticket["number"] != event["number"]:
+        return None
+    if kind == "pull_request":
+        if pr["draft"] or ticket["head"] != event["sha"]:
+            return None
+        return pr, ticket, {"kind": "status", "id": f"ready-for-review-{ticket['head']}"}
+    actor = {"id": event["sender"], "node_id": event["sender_node"]}
+    feedback = review_event(api, {"event": kind, "actor": actor}, pr, object_id)
+    return (pr, ticket, feedback) if feedback else None
+
+
 def identify(api, run):
+    if "webhook" in run:
+        return identify_webhook(api, run["webhook"])
     if (api.repo != BASE or (run.get("repository") or {}).get("full_name") != BASE
             or run["status"] != "completed"):
         return None

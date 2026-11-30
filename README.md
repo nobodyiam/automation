@@ -17,13 +17,13 @@ The workflow runs on the default branch of this automation repository. Upstream 
 ### Connecting a project
 
 1. Add `projects/OWNER/REPO/policy.json` and `prompt.md`. The policy selects the project's protected environment, fork and required checks. The receiver checks the actual upstream PR before assessing or publishing feedback.
-2. Enable the event forwarder in the upstream repository and add the controller as a receiving repository in its `PR_EVENT_SUBSCRIPTIONS` Actions variable. Receivers get every supported event by default. Apollo lists this controller in the optional upstream variable `PR_EVENT_COALESCE_CI_FOR` to group terminal CI signals and omit intermediate successes. The trusted receiver filters by project, open PR, author and source fork.
+2. Install the upstream GitHub App on the repository and configure its [webhook receiver](workers/pr-steward/README.md). The receiver authenticates deliveries, queues object identifiers and dispatches this repository. The controller checks the current PR, author and source fork again. Existing projects using the Actions forwarder can keep delivering source run IDs during migration.
 3. Configure the following settings. Restrict the upstream forwarding environment to its default branch and the controller project environment to this repository's default branch.
 
 | Location | Setting | Used for |
 | --- | --- | --- |
-| Upstream repository variable | `PR_EVENT_SUBSCRIPTIONS` | Apollo uses `{"nobodyiam/automation":{"workflow":"pr-steward.yml","token_id":"53838070"}}`. The map key is the destination. The numeric suffix selects its credential. |
-| Upstream environment secret | `PR_EVENT_DISPATCH_TOKEN_53838070` | Personal access token with Actions write access to this private receiver. |
+| Legacy upstream repository variable | `PR_EVENT_SUBSCRIPTIONS` | Apollo uses `{"nobodyiam/automation":{"workflow":"pr-steward.yml","token_id":"53838070"}}`. The map key is the destination. The numeric suffix selects its credential. |
+| Legacy upstream environment secret | `PR_EVENT_DISPATCH_TOKEN_53838070` | Personal access token with Actions write access to this private receiver. |
 | Controller repository variable | `PR_STEWARD_ACTIVE_PROJECTS` | Whitespace-separated upstream names enabled for processing. Remove a name to keep receiving events while pausing handling. |
 | Controller repository variable | `PR_STEWARD_MODEL` | Codex model ID for assessments across all enabled projects. |
 | Controller repository variable | `PR_STEWARD_REASONING_EFFORT` | Codex reasoning effort for those assessments. Choose a level supported by the selected model. |
@@ -37,7 +37,7 @@ To change the model or reasoning effort for new runs, edit the repository variab
 
 For another upstream, create its own profile and environment with the project settings above. Install the App on the new upstream and register a dedicated deploy key on its feature fork. The repository-level OpenAI key is shared.
 
-The Actions title includes the original run ID and retry number. The routing job logs the event and workflow path. Separate comments and failed CI attempts queue independently on the same PR. The publisher verifies the latest head and discussion. Bot-authored receipts and commit trailers identify previously applied replies and fixes. A silent skip has a private seven-day receipt scoped to the assessed head, event, discussion and controller version. An edit or a new head can therefore get a new assessment. Background readiness failures stay in Actions. Repeated processing failures for actionable feedback produce one public handoff per PR, failing stage and deployed controller version.
+The Actions title includes the webhook delivery ID or original run ID and the retry number. The routing job logs the event and workflow path. Separate comments and failed CI attempts queue independently on the same PR. The publisher verifies the latest head and discussion. Bot-authored receipts and commit trailers identify previously applied replies and fixes. A silent skip has a private seven-day receipt scoped to the assessed head, event, discussion and controller version. An edit or a new head can therefore get a new assessment. Background readiness failures stay in Actions. Repeated processing failures for actionable feedback produce one public handoff per PR, failing stage and deployed controller version.
 
 For a receipt check, dispatch `pr-steward.yml` with the upstream repository name and a real completed source run ID. `select` records receipt. For an enabled project, `route` verifies the original event and the worker rechecks the PR before acting. `assess` and `publish` run only when the event qualifies. When rotating credentials, set the replacements, verify dispatch, App authentication and fork push access, then revoke the replaced credentials at their issuers.
 

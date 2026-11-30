@@ -39,20 +39,58 @@ def load_project(source, root=PROJECTS):
     return directory, policy
 
 
+def parse_webhook(raw):
+    """Only identifiers cross the dispatch boundary. API objects are fetched by the worker."""
+    if len(raw) > 1024:
+        raise ValueError("Oversized webhook pointer")
+    event = json.loads(raw)
+    fields = {
+        "issue_comment": {"number", "id", "sender", "sender_node"},
+        "pull_request_review_comment": {"number", "id", "sender", "sender_node"},
+        "pull_request_review": {"number", "id", "sender", "sender_node"},
+        "pull_request": {"number", "sha"},
+        "check_run": {"id"},
+        "status": {"id", "sha"},
+        "workflow_run": {"id", "run_attempt"},
+    }
+    if not isinstance(event, dict) or not isinstance(event.get("event"), str):
+        raise ValueError("Invalid webhook pointer")
+    expected = fields.get(event["event"])
+    if not expected or event.keys() != expected | {"event", "delivery"}:
+        raise ValueError("Unexpected webhook fields")
+    if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", str(event["delivery"])):
+        raise ValueError("Invalid delivery ID")
+    for key in expected:
+        value = event[key]
+        if key == "sha":
+            valid = isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value)
+        elif key == "sender_node":
+            valid = isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_+=/-]{1,200}", value)
+        else:
+            valid = type(value) is int and 0 < value <= 2 ** 53 - 1
+        if not valid:
+            raise ValueError(f"Invalid webhook field: {key}")
+    return event
+
+
 def dispatch_input(payload, controller, ref):
     repository = payload["repository"]
     if not controller or repository["full_name"] != controller or ref != "refs/heads/" + repository["default_branch"]:
         raise ValueError("Expected a dispatch to the controller's default branch")
     args = payload["inputs"]
-    run_id, attempt = args["source_run_id"], int(args.get("attempt") or 0)
-    if not re.fullmatch(r"[1-9][0-9]{0,19}", run_id) or not 0 <= attempt <= 2:
-        raise ValueError("Invalid source run or retry number")
-    return args["source_repository"], run_id, args.get("final_only") == "true", attempt
+    run_id, webhook = args.get("source_run_id"), args.get("webhook_event")
+    attempt = int(args.get("attempt") or 0)
+    if bool(run_id) == bool(webhook) or not 0 <= attempt <= 2:
+        raise ValueError("Expected one event source and a valid retry number")
+    if run_id and not re.fullmatch(r"[1-9][0-9]{0,19}", run_id):
+        raise ValueError("Invalid source run")
+    pointer = parse_webhook(webhook) if webhook else run_id
+    return args["source_repository"], pointer, args.get("final_only") == "true", attempt
 
 
 def main():
     payload = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-    source, run_id, _, _ = dispatch_input(payload, os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_REF"])
+    source, pointer, _, _ = dispatch_input(payload, os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_REF"])
     _, policy = load_project(source)
     owner, repo = source.split("/")
     enabled = source in os.environ.get("ACTIVE_PROJECTS", "").split()
@@ -60,7 +98,8 @@ def main():
         for name, value in (("owner", owner), ("repo", repo), ("environment", policy["environment"]),
                             ("enabled", str(enabled).lower())):
             print(f"{name}={value}", file=out)
-    print(f"Received {source} run {run_id}. Automated handling is {'enabled' if enabled else 'paused'}.")
+    origin = pointer["delivery"] if isinstance(pointer, dict) else pointer
+    print(f"Received {source} event {origin}. Automated handling is {'enabled' if enabled else 'paused'}.")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,104 @@
+// GitHub App ingress. Only identifiers enter the queue or reach Actions.
+const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/;
+const sha = /^[\da-f]{40}$/;
+const feedbackActions = {
+  pull_request_review: ["submitted", "edited", "dismissed"],
+  pull_request_review_comment: ["created", "edited"],
+  issue_comment: ["created", "edited"],
+};
+const relayPaths = new Set([".github/workflows/pr-event-signal.yml", ".github/workflows/pr-event-forward.yml"]);
+
+async function validSignature(secret, signature, body) {
+  if (!secret || !/^sha256=[\da-f]{64}$/.test(signature ?? "")) return false;
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+  const bytes = Uint8Array.from(signature.slice(7).match(/../g), pair => parseInt(pair, 16));
+  return crypto.subtle.verify("HMAC", key, bytes, body);
+}
+
+function positive(value) {
+  return Number.isSafeInteger(value) && value > 0;
+}
+
+export function pointerFor(event, delivery, payload, env) {
+  if (String(payload.installation?.id) !== env.INSTALLATION_ID ||
+      String(payload.repository?.id) !== env.SOURCE_REPOSITORY_ID ||
+      payload.repository?.full_name !== env.SOURCE_REPOSITORY) return null;
+  const { action, pull_request: pr, issue, sender } = payload;
+  if (pr && (pr.user?.login !== env.CONTRIBUTOR || pr.head?.repo?.full_name !== env.FEATURE_FORK)) return null;
+  const common = { event, delivery };
+  if (Object.hasOwn(feedbackActions, event)) {
+    if (!feedbackActions[event].includes(action)) return null;
+    if (event === "issue_comment" && (!issue?.pull_request || issue.user?.login !== env.CONTRIBUTOR)) return null;
+    const item = event === "pull_request_review" ? payload.review : payload.comment;
+    const number = pr?.number ?? issue?.number;
+    if (!positive(number) || !positive(item?.id) || !positive(sender?.id) || !sender.node_id) return null;
+    if (sender.login === env.BOT_LOGIN && item.user?.login === env.BOT_LOGIN) return null;
+    return { ...common, number, id: item.id, sender: sender.id, sender_node: sender.node_id };
+  }
+  if (event === "pull_request" && action === "ready_for_review" && positive(pr?.number) && sha.test(pr.head?.sha)) {
+    return { ...common, number: pr.number, sha: pr.head.sha };
+  }
+  const run = payload.workflow_run;
+  if (event === "workflow_run" && action === "completed" && positive(run?.id) && positive(run.run_attempt) &&
+      !relayPaths.has(run.path?.split("@")[0]) && ["pull_request", "pull_request_target", "issue_comment"].includes(run.event)) {
+    if (run.event === "pull_request" && run.head_repository?.full_name &&
+        run.head_repository.full_name !== env.FEATURE_FORK && !run.pull_requests?.length) return null;
+    return { ...common, id: run.id, run_attempt: run.run_attempt };
+  }
+  if (event === "check_run" && action === "completed" && positive(payload.check_run?.id) &&
+      payload.check_run.app?.slug !== "github-actions") return { ...common, id: payload.check_run.id };
+  if (event === "status" && ["success", "failure", "error"].includes(payload.state) &&
+      positive(payload.id) && sha.test(payload.sha)) return { ...common, id: payload.id, sha: payload.sha };
+  return null;
+}
+
+export async function deliver(message, env, send = fetch) {
+  const { pointer, observe } = message;
+  const response = await send(`https://api.github.com/repos/${env.CONTROLLER}/actions/workflows/pr-steward.yml/dispatches`, {
+    method: "POST", redirect: "error",
+    headers: { Authorization: `Bearer ${env.DISPATCH_TOKEN}`, Accept: "application/vnd.github+json",
+      "Content-Type": "application/json", "User-Agent": "apollo-pr-steward-webhook" },
+    body: JSON.stringify({ ref: env.CONTROLLER_BRANCH, inputs: {
+      source_repository: env.SOURCE_REPOSITORY, webhook_event: JSON.stringify(pointer),
+      observe_only: String(observe || env.OBSERVE_ONLY !== "false"),
+    } }),
+  });
+  if (!response.ok) throw new Error(`GitHub dispatch returned ${response.status}`);
+}
+
+export default {
+  async fetch(request, env) {
+    if (new URL(request.url).pathname !== "/github") return new Response(null, { status: 404 });
+    if (request.method !== "POST") return new Response(null, { status: 405, headers: { Allow: "POST" } });
+    const body = await request.arrayBuffer();
+    if (!await validSignature(env.WEBHOOK_SECRET, request.headers.get("X-Hub-Signature-256"), body)) {
+      return new Response(null, { status: 401 });
+    }
+    const event = request.headers.get("X-GitHub-Event");
+    const delivery = request.headers.get("X-GitHub-Delivery");
+    if (!uuid.test(delivery ?? "")) return new Response(null, { status: 400 });
+    if (event === "ping") return new Response(null, { status: 204 });
+    let payload;
+    try { payload = JSON.parse(new TextDecoder().decode(body)); }
+    catch { return new Response(null, { status: 400 }); }
+    if (!payload || typeof payload !== "object") return new Response(null, { status: 400 });
+    const pointer = pointerFor(event, delivery, payload, env);
+    if (!pointer) return new Response(null, { status: 204 });
+    await env.EVENTS.send({ pointer, observe: env.OBSERVE_ONLY !== "false" });
+    return new Response(null, { status: 202 });
+  },
+  async queue(batch, env) {
+    for (const message of batch.messages) {
+      const { event, delivery } = message.body.pointer;
+      try {
+        await deliver(message.body, env);
+        console.log("Dispatched", event, delivery);
+        message.ack();
+      } catch (error) {
+        console.error("Dispatch failed", event, delivery, error.message);
+        message.retry({ delaySeconds: Math.min(900, 15 * 2 ** message.attempts) });
+      }
+    }
+  },
+};
