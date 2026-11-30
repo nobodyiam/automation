@@ -54,20 +54,23 @@ def simple(action, text=""):
 
 def load_run(api):
     payload = read(Path(os.environ["GITHUB_EVENT_PATH"]))
-    source, run_id, final_only, attempt = dispatch_input(payload, CONTROLLER, os.environ["GITHUB_REF"])
+    source, pointer, final_only, attempt = dispatch_input(payload, CONTROLLER, os.environ["GITHUB_REF"])
     if source != BASE:
         raise ValueError("Dispatch does not belong to this project")
     fork = api.request(f"repos/{FORK}")
     if (fork["full_name"] != FORK or not fork["fork"] or (fork.get("parent") or {}).get("full_name") != BASE):
         raise ValueError("The configured feature fork does not belong to the upstream repository")
-    return api.get("actions/runs/" + run_id), final_only, attempt
+    run = {"webhook": pointer} if isinstance(pointer, dict) else api.get("actions/runs/" + pointer)
+    return run, final_only, attempt
 
 
 def dispatch(run, final_only, attempt):
     receiver = GitHub(CONTROLLER, os.environ["CONTROLLER_ACTIONS_TOKEN"])
+    pointer = ({"webhook_event": json.dumps(run["webhook"])} if "webhook" in run
+               else {"source_run_id": str(run["id"])})
     receiver.post("actions/workflows/pr-steward.yml/dispatches", {
         "ref": os.environ["CONTROLLER_DEFAULT_BRANCH"],
-        "inputs": {"source_repository": BASE, "source_run_id": str(run["id"]),
+        "inputs": {"source_repository": BASE, **pointer,
                                     "final_only": str(final_only).lower(), "attempt": str(attempt)},
     })
 
@@ -103,7 +106,10 @@ def current_event(api, run):
 
 
 def route(api, run, final_only):
-    print(f"Upstream run {run['id']}: {run['event']} {run['path']} ({run['conclusion']}).")
+    if "webhook" in run:
+        print(f"Webhook {run['webhook']['delivery']}: {run['webhook']['event']}")
+    else:
+        print(f"Upstream run {run['id']}: {run['event']} {run['path']} ({run['conclusion']}).")
     current = identify(api, run)
     if not current:
         print("No matching open PR or feedback for this project.")
@@ -137,6 +143,7 @@ def route(api, run, final_only):
         reason = event["kind"]
     else:
         return
+    print(f"Selected PR #{ticket['number']} at {ticket['head']} for {reason}.")
     output("number", ticket["number"])
     output("reason", reason)
 

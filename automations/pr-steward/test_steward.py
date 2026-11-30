@@ -156,6 +156,45 @@ class Events(unittest.TestCase):
         login.start()
         self.addCleanup(login.stop)
 
+    def test_native_review_reuses_verified_feedback_identity_and_retries_same_pointer(self):
+        pointer = {"delivery": "dc932fbe-8ba0-4170-9c8e-6e109382d969", "event": "pull_request_review_comment",
+                   "number": 7, "id": 21, "sender": 17, "sender_node": "U_review"}
+        webhook = {"webhook": project.parse_webhook(json.dumps(pointer))}
+        self.assertEqual(events.identify(self.api, signal()), events.identify(self.api, webhook))
+        with patch("steward.GitHub") as client, patch.dict(os.environ, {
+                "CONTROLLER_ACTIONS_TOKEN": "fixture", "CONTROLLER_DEFAULT_BRANCH": "main"}):
+            steward.dispatch(webhook, True, 1)
+        args = client.return_value.post.call_args.args[1]["inputs"]
+        self.assertEqual((BASE, pointer, True, 1), project.dispatch_input({
+            "inputs": args, "repository": {"full_name": CONTROLLER, "default_branch": "main"}},
+            CONTROLLER, "refs/heads/main"))
+        for change in [{"sender": False}, {"id": "../21"}, {"untrusted": "text"}, {"delivery": "bad"}]:
+            with self.assertRaises(ValueError):
+                project.parse_webhook(json.dumps(dict(pointer, **change)))
+        self.api.item["pull_request_url"] += "0"
+        self.assertIsNone(events.identify(self.api, webhook))
+
+    def test_webhook_check_status_ready_and_ci_recheck_live_objects(self):
+        api = Mock(wraps=self.api, repo=BASE)
+        def resolve(**event):
+            return events.identify(api, {"webhook": event})
+        self.assertEqual("status", resolve(event="pull_request", number=7, sha=HEAD)[2]["kind"])
+        self.api.pr["draft"] = True
+        self.assertIsNone(resolve(event="pull_request", number=7, sha=HEAD))
+        self.api.pr["draft"] = False
+        api.list.side_effect = lambda path: ([{"id": 44, "state": "success"}] if "statuses?" in path else [self.api.pr])
+        self.assertEqual("commit-status-44", resolve(event="status", id=44, sha=HEAD)[2]["id"])
+        self.assertIsNone(resolve(event="status", id=45, sha=HEAD))
+        with patch.object(api, "get", side_effect=lambda path: self.api.pr if path.startswith("pulls/") else
+                          {"id": 33, "status": "completed", "app": {"slug": "third-party"}, "head_sha": HEAD}):
+            self.assertEqual("check-33", resolve(event="check_run", id=33)[2]["id"])
+        ci = dict(signal(), workflow_id=42, name="build", path=".github/workflows/build.yml",
+                  event="pull_request", run_attempt=2, head_repository={"full_name": FORK},
+                  head_sha=HEAD, conclusion="failure", html_url="url")
+        api.get.side_effect = lambda path: ci if path.startswith("actions/runs/") else self.api.get(path)
+        self.assertIsNone(resolve(event="workflow_run", id=11, run_attempt=1))
+        self.assertEqual("ci-11-2", resolve(event="workflow_run", id=11, run_attempt=2)[2]["id"])
+
     def test_review_binds_real_actor_to_original_fork_pr(self):
         _, ticket, event = events.identify(self.api, signal())
         self.assertEqual((FORK, "docs/guide", HEAD), (ticket["repo"], ticket["ref"], ticket["head"]))

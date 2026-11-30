@@ -1,0 +1,29 @@
+{
+  "name": "apollo-pr-steward",
+  "main": "index.mjs",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "vars": {
+    "SOURCE_REPOSITORY": "apolloconfig/apollo",
+    "SOURCE_REPOSITORY_ID": "53127403",
+    "INSTALLATION_ID": "187075479",
+    "CONTRIBUTOR": "nobodyiam",
+    "FEATURE_FORK": "nobodyiam/apollo",
+    "BOT_LOGIN": "apolloconfig-pr-steward[bot]",
+    "CONTROLLER": "nobodyiam/automation",
+    "CONTROLLER_BRANCH": "main",
+    "OBSERVE_ONLY": "true"
+  },
+  "queues": {
+    "producers": [{ "binding": "EVENTS", "queue": "apollo-pr-steward-events" }],
+    "consumers": [{
+      "queue": "apollo-pr-steward-events",
+      "max_batch_size": 5,
+      "max_batch_timeout": 2,
+      "max_retries": 8,
+      "dead_letter_queue": "apollo-pr-steward-failed"
+    }]
+  },
+  "observability": { "enabled": true }
+}

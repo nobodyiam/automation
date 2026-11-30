@@ -15,7 +15,7 @@
 #
 
 name: PR Steward
-run-name: ${{ github.event_name == 'workflow_dispatch' && format('{0} · upstream run {1} · {2} (attempt {3})', inputs.source_repository, inputs.source_run_id, inputs.final_only && 'readiness' || 'event', inputs.attempt) || github.event.pull_request.title }}
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('{0} · {1} · {2} (attempt {3})', inputs.source_repository, inputs.source_run_id || fromJSON(inputs.webhook_event || '{}').delivery, inputs.final_only && 'readiness' || 'event', inputs.attempt) || github.event.pull_request.title }}
 
 on:
   pull_request:
@@ -23,6 +23,7 @@ on:
       - .github/workflows/pr-steward*.yml
       - automations/pr-steward/**
       - projects/**
+      - workers/pr-steward/**
   workflow_dispatch:
     inputs:
       source_repository:
@@ -30,9 +31,15 @@ on:
         required: true
         type: string
       source_run_id:
-        description: Original upstream review signal or CI run ID
-        required: true
+        description: Original upstream review signal or CI run ID (legacy)
         type: string
+      webhook_event:
+        description: Verified App webhook object identifiers
+        type: string
+      observe_only:
+        description: Log the route without running assessment or publication
+        type: boolean
+        default: false
       final_only:
         description: Recheck readiness after handling the feedback
         type: boolean
@@ -58,6 +65,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - run: node --test workers/pr-steward/*.test.mjs
       - run: python3 -m unittest discover -s automations/pr-steward -v
 
   select:
@@ -121,7 +129,7 @@ jobs:
   handle:
     name: "PR #${{ needs.route.outputs.number }} · ${{ needs.route.outputs.reason }}"
     needs: [select, route]
-    if: needs.route.outputs.number != ''
+    if: needs.route.outputs.number != '' && !inputs.observe_only
     concurrency:
       group: steward-${{ inputs.source_repository }}-pr-${{ needs.route.outputs.number }}
       queue: max
