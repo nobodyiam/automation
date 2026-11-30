@@ -313,6 +313,16 @@ class Events(unittest.TestCase):
             for title in (f"Commit status {HEAD} pending", f"Commit status {BASE_SHA} success", "PR event 7 0"):
                 self.assertIsNone(events.identify(self.api, dict(run, display_title=title)))
 
+    def test_fork_sha_without_upstream_commit_association_needs_one_matching_open_head(self):
+        def lookup(path):
+            return [] if path.startswith("commits/") else open_pulls
+        open_pulls = [self.api.pr]
+        with patch.object(self.api, "list", side_effect=lookup):
+            self.assertEqual(7, events.status_at_head(self.api, HEAD, "check-33")[1]["number"])
+            self.assertIsNone(events.status_at_head(self.api, BASE_SHA, "check-33"))
+            open_pulls.append(dict(self.api.pr, number=8))
+            self.assertIsNone(events.status_at_head(self.api, HEAD, "check-33"))
+
     def test_external_check_wakes_only_the_current_head(self):
         run = dict(signal(), event="check_run", display_title="PR event 0 81")
         check = {"id": 81, "status": "completed", "app": {"slug": "coderabbitai"}, "head_sha": HEAD}

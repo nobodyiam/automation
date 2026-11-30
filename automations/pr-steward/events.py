@@ -112,6 +112,10 @@ def linked_pulls(run):
 def status_at_head(api, head, event_id):
     pulls = api.list(f"commits/{head}/pulls?per_page=100")
     eligible = [p for p in pulls if destination(p) and p["head"]["sha"] == head]
+    if not eligible:
+        # GitHub may return no associated upstream PR for a commit in a feature fork.
+        pulls = api.list("pulls?state=open&per_page=100")
+        eligible = [p for p in pulls if p["head"]["sha"] == head and destination(p)]
     if len(eligible) != 1:
         return None
     pr = api.get(f"pulls/{eligible[0]['number']}")
