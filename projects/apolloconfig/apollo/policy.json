@@ -10,7 +10,6 @@
     "cla",
     "javascript-test",
     "openapi-compatibility",
-    "pr-event-tests",
     "portal-ui-e2e",
     "portal-login-e2e",
     "external-discovery-smoke",
