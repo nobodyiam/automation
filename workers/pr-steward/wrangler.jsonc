@@ -13,7 +13,7 @@
     "BOT_LOGIN": "apolloconfig-pr-steward[bot]",
     "CONTROLLER": "nobodyiam/automation",
     "CONTROLLER_BRANCH": "main",
-    "OBSERVE_ONLY": "true"
+    "OBSERVE_ONLY": "false"
   },
   "queues": {
     "producers": [{ "binding": "EVENTS", "queue": "apollo-pr-steward-events" }],

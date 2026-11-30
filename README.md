@@ -18,12 +18,10 @@ The workflow runs on the default branch of this automation repository. Upstream 
 
 1. Add `projects/OWNER/REPO/policy.json` and `prompt.md`. The policy selects the project's protected environment, fork and required checks. The receiver checks the actual upstream PR before assessing or publishing feedback.
 2. Install the upstream GitHub App on the repository and configure its [webhook receiver](workers/pr-steward/README.md). The receiver authenticates deliveries, queues object identifiers and dispatches this repository. The controller checks the current PR, author and source fork again. Existing projects using the Actions forwarder can keep delivering source run IDs during migration.
-3. Configure the following settings. Restrict the upstream forwarding environment to its default branch and the controller project environment to this repository's default branch.
+3. Configure the following settings. Restrict the controller project environment to this repository's default branch.
 
 | Location | Setting | Used for |
 | --- | --- | --- |
-| Legacy upstream repository variable | `PR_EVENT_SUBSCRIPTIONS` | Apollo uses `{"nobodyiam/automation":{"workflow":"pr-steward.yml","token_id":"53838070"}}`. The map key is the destination. The numeric suffix selects its credential. |
-| Legacy upstream environment secret | `PR_EVENT_DISPATCH_TOKEN_53838070` | Personal access token with Actions write access to this private receiver. |
 | Controller repository variable | `PR_STEWARD_ACTIVE_PROJECTS` | Whitespace-separated upstream names enabled for processing. Remove a name to keep receiving events while pausing handling. |
 | Controller repository variable | `PR_STEWARD_MODEL` | Codex model ID for assessments across all enabled projects. |
 | Controller repository variable | `PR_STEWARD_REASONING_EFFORT` | Codex reasoning effort for those assessments. Choose a level supported by the selected model. |
