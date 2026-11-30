@@ -56,7 +56,7 @@ export function pointerFor(event, delivery, payload, env) {
 export async function deliver(message, env, send = fetch) {
   const { pointer, observe } = message;
   const response = await send(`https://api.github.com/repos/${env.CONTROLLER}/actions/workflows/pr-steward.yml/dispatches`, {
-    method: "POST", redirect: "error",
+    method: "POST", redirect: "manual",
     headers: { Authorization: `Bearer ${env.DISPATCH_TOKEN}`, Accept: "application/vnd.github+json",
       "Content-Type": "application/json", "User-Agent": "apollo-pr-steward-webhook" },
     body: JSON.stringify({ ref: env.CONTROLLER_BRANCH, inputs: {

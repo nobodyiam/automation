@@ -67,6 +67,7 @@ test("dispatches to the configured controller, preserves observation across cuto
   const matches = [];
   const send = async (url, options) => {
     assert.equal(url, "https://api.github.com/repos/author/automation/actions/workflows/pr-steward.yml/dispatches");
+    assert.equal(options.redirect, "manual");
     const { ref, inputs } = JSON.parse(options.body);
     assert.equal(ref, "main");
     assert.deepEqual(JSON.parse(inputs.webhook_event), pointer);
@@ -77,5 +78,7 @@ test("dispatches to the configured controller, preserves observation across cuto
     await deliver({ pointer, observe }, { ...env, OBSERVE_ONLY: flag }, send);
   }
   assert.deepEqual(matches, ["true", "true", "false"]);
-  await assert.rejects(deliver({ pointer, observe: true }, env, async () => new Response(null, { status: 403 })));
+  for (const status of [302, 403]) {
+    await assert.rejects(deliver({ pointer, observe: true }, env, async () => new Response(null, { status })));
+  }
 });
