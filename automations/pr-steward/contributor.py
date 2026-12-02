@@ -111,6 +111,9 @@ def publish(api, number, head, folder):
     verdict = plan["verdict"]
     if verdict == "findings":
         body = safe_text(plan)
+    elif verdict == "already_reported" and plan["text"] == "":
+        print("Outstanding findings are already in the PR discussion.")
+        return True
     elif verdict == "clean" and plan["text"] == "":
         if not can_announce(api, ticket, state, threads, comments):
             print("No findings. Waiting for the PR's review threads and required checks.")

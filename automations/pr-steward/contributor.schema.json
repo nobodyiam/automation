@@ -2,7 +2,7 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
-    "verdict": {"type": "string", "enum": ["findings", "clean", "incomplete"]},
+    "verdict": {"type": "string", "enum": ["findings", "already_reported", "clean", "incomplete"]},
     "text": {"type": "string"}
   },
   "required": ["verdict", "text"]

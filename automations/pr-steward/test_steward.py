@@ -831,6 +831,17 @@ class ContributorReview(unittest.TestCase):
         self.assertTrue(self.publish("findings", "duplicate"))
         self.assertEqual([], self.api.writes)
 
+    def test_existing_standalone_finding_is_review_evidence_and_stays_silent(self):
+        self.api.reviews.append({"id": 27, "state": "CHANGES_REQUESTED", "body": "Rerunning A cancels B.",
+                                 "user": {"type": "User", "login": AUTHOR}})
+        self.prepare()
+        discussion = steward.read(self.folder / "review.json")["conversation_and_reviews"]
+        self.assertTrue(any(item["state"] == "CHANGES_REQUESTED" and item["body"] == "Rerunning A cancels B."
+                            for item in discussion))
+        self.assertTrue(self.publish("already_reported"))
+        self.assertEqual([], self.api.writes)
+        self.checks.assert_not_called()
+
     def test_clean_waits_for_current_checks_threads_and_posts_fixed_handoff(self):
         self.checks.return_value = False
         self.prepare()
