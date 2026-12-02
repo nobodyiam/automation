@@ -38,7 +38,7 @@ test("validates exact bytes before accepting any event and waits for durable rec
 
 test("accepts only configured installation, repository, eligible PR and supported reviews", () => {
   for (const change of [{ installation: { id: 9 } }, { repository: { id: 9 } }, { action: "deleted" },
-    { pull_request: { ...pr, user: { login: "another" } } },
+    { pull_request: { ...pr, head: { repo: { full_name: "unexpected/fork" }, sha } } },
     { sender: { ...sender, login: env.BOT_LOGIN }, comment: { id: 42, user: { login: env.BOT_LOGIN } } }]) {
     assert.equal(pointerFor(inline, delivery, { ...comment, ...change }, env), null);
   }
@@ -80,5 +80,28 @@ test("dispatches to the configured controller, preserves observation across cuto
   assert.deepEqual(matches, ["true", "true", "false"]);
   for (const status of [302, 403]) {
     await assert.rejects(deliver({ pointer, observe: true }, env, async () => new Response(null, { status })));
+  }
+});
+
+test("delivers contributor lifecycle events for the exact head, including same-repo branches", async () => {
+  for (const source of ["guest/fork", env.SOURCE_REPOSITORY]) {
+    const guest = { ...pr, draft: false, user: { login: "guest" }, head: { sha, repo: { full_name: source } } };
+    const queued = [];
+    const bindings = { ...env, EVENTS: { send: async message => queued.push(message.pointer) } };
+    for (const action of ["opened", "reopened", "synchronize", "ready_for_review"]) {
+      const response = await worker.fetch(post("pull_request", { ...base, action, pull_request: guest }), bindings);
+      assert.equal(response.status, 202);
+      assert.deepEqual(queued.at(-1), { event: "pull_request", delivery, number: 7, sha });
+    }
+    const pick = (event, payload) => pointerFor(event, delivery, { ...base, pull_request: guest, ...payload }, env);
+    for (const action of ["closed", "edited", "converted_to_draft"]) assert.equal(pick("pull_request", { action }), null);
+    assert.equal(pick("pull_request", { action: "edited", changes: { base: { ref: { from: "old" } } } }).sha, sha);
+    assert.equal(pick("pull_request", { action: "opened", pull_request: { ...guest, draft: true } }), null);
+    assert.equal(pick("pull_request", { action: "opened", pull_request: pr }), null);
+    assert.equal(pick("pull_request_review_thread", { action: "resolved" }).sha, sha);
+    const feedback = { ...comment, pull_request: guest };
+    assert.equal(pick(inline, feedback).number, 7);
+    assert.equal(pick(inline, { ...feedback, sender: { ...sender, login: env.BOT_LOGIN },
+      comment: { id: 42, user: { login: env.BOT_LOGIN } } }), null);
   }
 });

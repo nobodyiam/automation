@@ -49,6 +49,7 @@ def parse_webhook(raw):
         "pull_request_review_comment": {"number", "id", "sender", "sender_node"},
         "pull_request_review": {"number", "id", "sender", "sender_node"},
         "pull_request": {"number", "sha"},
+        "pull_request_review_thread": {"number", "sha"},
         "check_run": {"id"},
         "status": {"id", "sha"},
         "workflow_run": {"id", "run_attempt"},

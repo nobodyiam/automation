@@ -6,12 +6,21 @@ Personal GitHub development workflows and their project configurations.
 
 PR Steward receives review and CI events from registered repositories. It checks the upstream PR, assesses the feedback, and publishes a verified fix to the original feature branch in the contributor's fork. It can also answer a question in its thread, stay silent on obsolete feedback, or ask for a maintainer's decision or final review.
 
+For Apollo PRs opened by other authors, Steward independently reviews the current diff.
+It publishes actionable findings as a commit-bound GitHub comment review. A clean
+assessment can announce **Ready for a maintainer's final review** once required checks
+pass, the PR is mergeable and outstanding review threads are resolved. New commits
+receive a fresh assessment. Duplicate deliveries share a per-PR queue and a bot-authored
+receipt for the head and base branch. Contributor reviews have their own schema and
+publisher. The publisher's upstream token can post PR reviews and read checks. Only
+the owner's fix publisher has access to the fork deploy key.
+
 The workflow runs on the default branch of this automation repository. Upstream PRs, the contributor's feature branches, and the controller can all have different default branches.
 
 - [The workflow](.github/workflows/pr-steward.yml) identifies the project and PR, and drops draft or pending readiness signals. Eligible work enters a queue for that PR. [The processing workflow](.github/workflows/pr-steward-handle.yml) gathers evidence, runs Codex in a separate job and publishes validated results.
 - [The worker](automations/pr-steward) verifies source runs, current commits, review threads and required checks. Retries come back to this repository.
 - During final review, Steward checks the fixing commits against the current head. It replies to each open thread with links to the verified commits and resolves the thread after GitHub confirms the reply. It checks the PR and CI again before mentioning the maintainer. A retry can resume after a partial publication. Feedback that cannot be traced to a verified fix stays open for a decision.
-- [Apollo's policy](projects/apolloconfig/apollo/policy.json) configures the fork and CI checks. Every open Apollo PR authored by the controller owner from that owner's Apollo fork qualifies, including drafts. No enrollment label, PR count, file type or diff size determines admission.
+- [Apollo's policy](projects/apolloconfig/apollo/policy.json) configures the fork and CI checks. Every open Apollo PR authored by the controller owner from that owner's Apollo fork qualifies, including drafts. The optional `review_contributors` policy also enables advisory review on non-draft PRs from other authors with public heads, including same-repository branches.
 - [Apollo's review instructions](projects/apolloconfig/apollo/prompt.md) ask Codex to assess each review comment against the current head. It can inspect the entire diff, including renames, deletions and binary entries. For a verified fix, the publisher applies exact replacements to existing changed text files on the original feature branch. A decision or an edit the publisher cannot verify goes to the maintainer. Drafts can receive fixes and replies. The final ready notice goes only to a non-draft PR, and a human retains approval and merge.
 
 ### Connecting a project

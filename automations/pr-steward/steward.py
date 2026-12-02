@@ -25,6 +25,7 @@ import shutil
 import subprocess
 import sys
 
+import contributor
 from events import AUTHOR, BASE, CONTROLLER, FORK, PROJECT_DIR, destination, identify
 from github_io import GitHub, InvalidReplacement, UnpublishableEdit, fetch_evidence, push_fork
 from project import dispatch_input
@@ -110,12 +111,18 @@ def route(api, run, final_only):
         print(f"Webhook {run['webhook']['delivery']}: {run['webhook']['event']}")
     else:
         print(f"Upstream run {run['id']}: {run['event']} {run['path']} ({run['conclusion']}).")
-    current = identify(api, run)
+    current = identify(api, run, contributors=True)
     if not current:
         print("No matching open PR or feedback for this project.")
         return
     pr, ticket, event = current
-    if final_only or event["kind"] == "status":
+    if pr["user"]["login"] != AUTHOR:
+        new_diff = run.get("webhook", {}).get("event") == "pull_request"
+        if not contributor.needs_review(api, ticket, new_diff):
+            return
+        reason = "contributor review"
+        output("review_head", ticket["head"])
+    elif final_only or event["kind"] == "status":
         if pr["draft"]:
             print(f"PR #{ticket['number']} is a draft; no readiness check needed.")
             return
@@ -503,6 +510,17 @@ if __name__ == "__main__":
                 if attempt_number:
                     raise
                 print("Retrying the read-only event lookup in this job.")
+        sys.exit(0)
+    if sys.argv[1] in {"prepare-contributor", "publish-contributor", "retry-contributor"}:
+        number, head = int(os.environ["VERIFIED_PR"]), os.environ["VERIFIED_HEAD"]
+        if sys.argv[1] == "prepare-contributor":
+            if contributor.prepare(api, number, head, folder):
+                output("model", "true")
+                output("active", "true")
+        elif sys.argv[1] == "retry-contributor" or not contributor.publish(api, number, head, folder):
+            run, final_only, attempt = load_run(api)
+            if attempt < 2 and contributor.live_pr(api, number, head):
+                dispatch(run, final_only, attempt + 1)
         sys.exit(0)
     run, final_only, attempt = load_run(api)
     if sys.argv[1] == "prepare":

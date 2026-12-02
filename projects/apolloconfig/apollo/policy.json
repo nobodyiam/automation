@@ -1,5 +1,6 @@
 {
   "upstream": "apolloconfig/apollo",
+  "review_contributors": true,
   "fork_name": "apollo",
   "environment": "pr-steward-apollo",
   "receipt_prefix": "apollo-pr-steward",

@@ -102,6 +102,7 @@ jobs:
     outputs:
       number: ${{ steps.route.outputs.number }}
       reason: ${{ steps.route.outputs.reason }}
+      review_head: ${{ steps.route.outputs.review_head }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -143,6 +144,7 @@ jobs:
       repo: ${{ needs.select.outputs.repo }}
       environment: ${{ needs.select.outputs.environment }}
       number: ${{ needs.route.outputs.number }}
+      review_head: ${{ needs.route.outputs.review_head }}
     secrets:
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       PR_STEWARD_UPSTREAM_APP_PRIVATE_KEY: ${{ secrets.PR_STEWARD_UPSTREAM_APP_PRIVATE_KEY }}
