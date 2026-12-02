@@ -1,0 +1,9 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "verdict": {"type": "string", "enum": ["findings", "clean", "incomplete"]},
+    "text": {"type": "string"}
+  },
+  "required": ["verdict", "text"]
+}

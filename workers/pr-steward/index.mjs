@@ -25,25 +25,29 @@ export function pointerFor(event, delivery, payload, env) {
       String(payload.repository?.id) !== env.SOURCE_REPOSITORY_ID ||
       payload.repository?.full_name !== env.SOURCE_REPOSITORY) return null;
   const { action, pull_request: pr, issue, sender } = payload;
-  if (pr && (pr.user?.login !== env.CONTRIBUTOR || pr.head?.repo?.full_name !== env.FEATURE_FORK)) return null;
+  const contributor = pr?.user?.login && pr.user.login !== env.CONTRIBUTOR;
+  if (pr && (contributor ? pr.draft || !pr.head?.repo?.full_name :
+      pr.head?.repo?.full_name !== env.FEATURE_FORK)) return null;
   const common = { event, delivery };
   if (Object.hasOwn(feedbackActions, event)) {
     if (!feedbackActions[event].includes(action)) return null;
-    if (event === "issue_comment" && (!issue?.pull_request || issue.user?.login !== env.CONTRIBUTOR)) return null;
+    if (event === "issue_comment" && !issue?.pull_request) return null;
     const item = event === "pull_request_review" ? payload.review : payload.comment;
     const number = pr?.number ?? issue?.number;
     if (!positive(number) || !positive(item?.id) || !positive(sender?.id) || !sender.node_id) return null;
     if (sender.login === env.BOT_LOGIN && item.user?.login === env.BOT_LOGIN) return null;
     return { ...common, number, id: item.id, sender: sender.id, sender_node: sender.node_id };
   }
-  if (event === "pull_request" && action === "ready_for_review" && positive(pr?.number) && sha.test(pr.head?.sha)) {
+  const reviewHead = contributor && (["opened", "reopened", "synchronize"].includes(action) ||
+    (action === "edited" && payload.changes?.base));
+  const resolved = contributor && event === "pull_request_review_thread" && action === "resolved";
+  if ((event === "pull_request" && (action === "ready_for_review" || reviewHead) || resolved) &&
+      positive(pr?.number) && sha.test(pr.head?.sha)) {
     return { ...common, number: pr.number, sha: pr.head.sha };
   }
   const run = payload.workflow_run;
   if (event === "workflow_run" && action === "completed" && positive(run?.id) && positive(run.run_attempt) &&
       !relayPaths.has(run.path?.split("@")[0]) && ["pull_request", "pull_request_target", "issue_comment"].includes(run.event)) {
-    if (run.event === "pull_request" && run.head_repository?.full_name &&
-        run.head_repository.full_name !== env.FEATURE_FORK && !run.pull_requests?.length) return null;
     return { ...common, id: run.id, run_attempt: run.run_attempt };
   }
   if (event === "check_run" && action === "completed" && positive(payload.check_run?.id) &&

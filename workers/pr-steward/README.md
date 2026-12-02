@@ -19,10 +19,13 @@ Use Wrangler 4 from this directory. Create the two queues named in
 
 On the GitHub App registration, enable the webhook, set the HTTPS URL and shared
 secret, keep TLS verification enabled and subscribe to Pull requests, Pull
-request reviews, Pull request review comments, Issue comments, Workflow runs,
+request reviews, Pull request review comments, Pull request review threads, Issue comments, Workflow runs,
 Check runs and Statuses. Approve installation changes if GitHub requests them.
 The installation and repository IDs in `wrangler.jsonc` bind the ingress to
-this installation. Keep the model credentials and fork deploy key in Actions.
+this installation. Contributor PRs trigger a review on open, reopen, synchronize,
+base retarget and transition out of draft. Completed CI and reviews can wake a deferred
+ready notice. The Pull request review threads subscription also wakes it when the final
+thread is resolved without another commit or CI event. Keep the model credentials and fork deploy key in Actions.
 
 ## Verification and recovery
 

@@ -42,12 +42,18 @@ def our_comment(item):
     return bool(login and item["user"]["login"] == login and item["user"].get("type") == "Bot")
 
 
-def destination(pr):
+def destination(pr, *, contributors=False):
     head, base = pr["head"], pr["base"]
     repo = head.get("repo") or {}
     ref = head["ref"]
-    if (pr["state"] != "open" or pr["user"]["login"] != AUTHOR or base["repo"]["full_name"] != BASE
-            or repo.get("full_name") != FORK or repo.get("private", True)
+    other_author = pr["user"]["login"] != AUTHOR
+    if other_author:
+        if not contributors or not POLICY.get("review_contributors") or pr["draft"]:
+            return None
+    elif repo.get("full_name") != FORK:
+        return None
+    if (pr["state"] != "open" or base["repo"]["full_name"] != BASE
+            or not repo.get("full_name") or repo.get("private", True)
             or not all(re.fullmatch(r"[0-9a-f]{40}", side["sha"]) for side in (head, base))):
         return None
     return {"number": pr["number"], "repo": repo["full_name"], "ref": ref, "head": head["sha"],
@@ -109,23 +115,23 @@ def linked_pulls(run):
             if pr.get("url") == f"https://api.github.com/repos/{BASE}/pulls/{pr['number']}"]
 
 
-def status_at_head(api, head, event_id):
+def status_at_head(api, head, event_id, *, contributors=False):
     pulls = api.list(f"commits/{head}/pulls?per_page=100")
-    eligible = [p for p in pulls if destination(p) and p["head"]["sha"] == head]
+    eligible = [p for p in pulls if destination(p, contributors=contributors) and p["head"]["sha"] == head]
     if not eligible:
         # GitHub may return no associated upstream PR for a commit in a feature fork.
         pulls = api.list("pulls?state=open&per_page=100")
-        eligible = [p for p in pulls if p["head"]["sha"] == head and destination(p)]
+        eligible = [p for p in pulls if p["head"]["sha"] == head and destination(p, contributors=contributors)]
     if len(eligible) != 1:
         return None
     pr = api.get(f"pulls/{eligible[0]['number']}")
-    ticket = destination(pr)
+    ticket = destination(pr, contributors=contributors)
     if not ticket or ticket["head"] != head:
         return None
     return pr, ticket, {"kind": "status", "id": event_id}
 
 
-def identify_webhook(api, event):
+def identify_webhook(api, event, contributors):
     kind, object_id = event["event"], event.get("id")
     if api.repo != BASE:
         return None
@@ -135,23 +141,23 @@ def identify_webhook(api, event):
         if (run["id"] != object_id or run["run_attempt"] != event["run_attempt"]
                 or path in {RELAY, ".github/workflows/pr-event-forward.yml"}):
             return None
-        return identify(api, run)
+        return identify(api, run, contributors=contributors)
     if kind == "check_run":
         check = api.get(f"check-runs/{object_id}")
         if check["id"] == object_id and check["status"] == "completed" and check["app"]["slug"] != "github-actions":
-            return status_at_head(api, check["head_sha"], f"check-{object_id}")
+            return status_at_head(api, check["head_sha"], f"check-{object_id}", contributors=contributors)
         return None
     if kind == "status":
         head = event["sha"]
         statuses = api.list(f"commits/{head}/statuses?per_page=100")
         if any(s["id"] == object_id and s["state"] in {"success", "error", "failure"} for s in statuses):
-            return status_at_head(api, head, f"commit-status-{object_id}")
+            return status_at_head(api, head, f"commit-status-{object_id}", contributors=contributors)
         return None
     pr = api.get(f"pulls/{event['number']}")
-    ticket = destination(pr)
+    ticket = destination(pr, contributors=contributors)
     if not ticket or ticket["number"] != event["number"]:
         return None
-    if kind == "pull_request":
+    if kind in {"pull_request", "pull_request_review_thread"}:
         if pr["draft"] or ticket["head"] != event["sha"]:
             return None
         return pr, ticket, {"kind": "status", "id": f"ready-for-review-{ticket['head']}"}
@@ -160,9 +166,9 @@ def identify_webhook(api, event):
     return (pr, ticket, feedback) if feedback else None
 
 
-def identify(api, run):
+def identify(api, run, *, contributors=False):
     if "webhook" in run:
-        return identify_webhook(api, run["webhook"])
+        return identify_webhook(api, run["webhook"], contributors)
     if (api.repo != BASE or (run.get("repository") or {}).get("full_name") != BASE
             or run["status"] != "completed"):
         return None
@@ -239,23 +245,23 @@ def identify(api, run):
                 return None
             number, object_id = map(int, match.groups())
             pr = api.get(f"pulls/{number}")
-            ticket = destination(pr)
+            ticket = destination(pr, contributors=contributors)
             if not ticket or not review_event(api, run, pr, object_id):
                 return None
             return pr, ticket, {"kind": "status", "id": f"status-{run['id']}-{run['run_attempt']}"}
         numbers = linked_pulls(run)
         head_repo = (run.get("head_repository") or {}).get("full_name")
-        if not numbers and head_repo == FORK:
+        if not numbers and head_repo and (head_repo == FORK or contributors):
             head = query_string(head_repo.split("/")[0] + ":" + run["head_branch"])
             numbers = [p["number"] for p in api.list(f"pulls?state=open&head={head}")]
         if len(numbers) != 1:
             return None
         pr = api.get(f"pulls/{numbers[0]}")
-        ticket = destination(pr)
+        ticket = destination(pr, contributors=contributors)
         if not ticket:
             return None
         if run["event"] == "pull_request_target":
-            if head_repo not in {FORK, BASE} or head_repo == FORK and run["head_branch"] != ticket["ref"]:
+            if head_repo not in {ticket["repo"], BASE} or head_repo != BASE and run["head_branch"] != ticket["ref"]:
                 return None
             # A target workflow can execute on the base SHA. Only refresh readiness.
             event = {"kind": "status", "id": f"status-{run['id']}"}

@@ -30,6 +30,9 @@ on:
       environment:
         required: true
         type: string
+      review_head:
+        required: false
+        type: string
       number:
         required: true
         type: string
@@ -43,6 +46,7 @@ on:
         required: true
 permissions: {}
 env:
+  VERIFIED_HEAD: ${{ inputs.review_head }}
   VERIFIED_PR: ${{ inputs.number }}
   SOURCE_REPOSITORY: ${{ inputs.source_repository }}
   CONTROLLER_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -82,7 +86,12 @@ jobs:
           RECEIPT_READ_TOKEN: ${{ github.token }}
           GH_TOKEN: ${{ steps.upstream.outputs.token }}
           PR_STEWARD_BOT_LOGIN: ${{ format('{0}[bot]', steps.upstream.outputs.app-slug) }}
-        run: python3 automations/pr-steward/steward.py prepare
+        run: |
+          if [[ -n "$VERIFIED_HEAD" ]]; then
+            python3 automations/pr-steward/steward.py prepare-contributor
+          else
+            python3 automations/pr-steward/steward.py prepare
+          fi
       - if: steps.prepare.outputs.active == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -118,7 +127,7 @@ jobs:
           effort: ${{ vars.PR_STEWARD_REASONING_EFFORT }}
           prompt-file: ${{ runner.temp }}/steward/prompt.md
           output-file: ${{ runner.temp }}/steward/plan.json
-          output-schema-file: ${{ github.workspace }}/automations/pr-steward/plan.schema.json
+          output-schema-file: ${{ github.workspace }}/automations/pr-steward/${{ inputs.review_head && 'contributor.schema.json' || 'plan.schema.json' }}
           working-directory: ${{ runner.temp }}/steward
           permission-profile: ':read-only'
           safety-strategy: drop-sudo
@@ -135,7 +144,7 @@ jobs:
   publish:
     needs: [prepare, assess]
     if: >-
-      always() && !cancelled() &&
+      always() && !cancelled() && !inputs.review_head &&
       (needs.prepare.result == 'failure' || needs.prepare.outputs.active == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -213,3 +222,56 @@ jobs:
           CONTROLLER_ACTIONS_TOKEN: ${{ github.token }}
           FAILURE_STAGE: ${{ needs.prepare.result == 'failure' && 'prepare' || needs.assess.result == 'failure' && 'assess' || 'publish' }}
         run: python3 automations/pr-steward/steward.py recover
+
+  publish-contributor:
+    needs: [prepare, assess]
+    if: >-
+      always() && !cancelled() && inputs.review_head &&
+      (needs.prepare.result == 'failure' || needs.prepare.outputs.active == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: upstream
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ vars.PR_STEWARD_UPSTREAM_APP_ID }}
+          private-key: ${{ secrets.PR_STEWARD_UPSTREAM_APP_PRIVATE_KEY }}
+          owner: ${{ inputs.owner }}
+          repositories: ${{ inputs.repo }}
+          permission-contents: read
+          permission-issues: read
+          permission-pull-requests: write
+          permission-checks: read
+          permission-statuses: read
+          permission-actions: read
+      - if: needs.assess.result == 'success'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: steward-input
+          path: ${{ runner.temp }}/steward
+      - if: needs.assess.result == 'success'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: steward-assessment
+          path: ${{ runner.temp }}/steward
+      - if: needs.assess.result == 'success'
+        env:
+          GH_TOKEN: ${{ steps.upstream.outputs.token }}
+          PR_STEWARD_BOT_LOGIN: ${{ format('{0}[bot]', steps.upstream.outputs.app-slug) }}
+          CONTROLLER_ACTIONS_TOKEN: ${{ github.token }}
+        run: python3 automations/pr-steward/steward.py publish-contributor
+      - if: >-
+          !cancelled() && steps.upstream.outcome == 'success' &&
+          (failure() || needs.prepare.result == 'failure' || needs.assess.result == 'failure')
+        env:
+          GH_TOKEN: ${{ steps.upstream.outputs.token }}
+          CONTROLLER_ACTIONS_TOKEN: ${{ github.token }}
+        run: python3 automations/pr-steward/steward.py retry-contributor

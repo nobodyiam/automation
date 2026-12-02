@@ -31,6 +31,7 @@ with patch.dict(os.environ, {"GITHUB_REPOSITORY": "contributor/automation", "SOU
     import events
 from events import AUTHOR, BASE, CONTROLLER, FORK
 from github_io import InvalidReplacement, UnpublishableEdit, edit_files, fetch_evidence, push_fork
+import contributor
 import project
 import review
 import steward
@@ -773,6 +774,93 @@ class Handling(unittest.TestCase):
             self.assertTrue(review.ready_checks(self.api, ticket, state))
             items.append({"name": "optional", "status": "IN_PROGRESS"})
             self.assertFalse(review.ready_checks(self.api, ticket, state))
+
+
+class ContributorReview(unittest.TestCase):
+    def setUp(self):
+        self.api = GitHubFixture()
+        self.api.pr["user"]["login"] = "guest"
+        self.api.pr["head"]["repo"]["full_name"] = "guest/apollo"
+        self.api.threads.clear()
+        self.run = {"webhook": {"event": "pull_request", "number": 7, "sha": HEAD, "delivery": "test"}}
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.folder = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        self.stack.enter_context(patch.dict(os.environ, {"PR_STEWARD_BOT_LOGIN": WRITER,
+                                                        "GITHUB_OUTPUT": str(self.folder / "output")}))
+        self.stack.enter_context(patch.object(contributor, "linked_issues", return_value=[]))
+        self.checks = self.stack.enter_context(patch.object(contributor, "ready_checks", return_value=True))
+
+    def prepare(self):
+        self.assertTrue(contributor.prepare(self.api, 7, HEAD, self.folder))
+
+    def publish(self, verdict, text=""):
+        steward.save(self.folder / "plan.json", {"verdict": verdict, "text": text})
+        return contributor.publish(self.api, 7, HEAD, self.folder)
+
+    def test_both_fork_and_same_repo_heads_select_only_review(self):
+        for repo in ("guest/apollo", BASE, FORK):
+            self.api.pr["head"]["repo"]["full_name"] = repo
+            self.assertIsNone(steward.current_event(self.api, self.run))
+            steward.route(self.api, self.run, False)
+            self.assertIn("review_head=" + HEAD, (self.folder / "output").read_text())
+            self.assertIsNone(events.destination(self.api.pr))
+        for change in ({"draft": True}, {"state": "closed"}, {"user": {"login": AUTHOR}}):
+            with patch.dict(self.api.pr, change):
+                self.assertIsNone(contributor.live_pr(self.api, 7, HEAD))
+
+    def test_foreign_ci_without_association_can_wake_only_its_verified_head(self):
+        run = dict(signal(), workflow_id=42, name="build", path=".github/workflows/build.yml",
+                   event="pull_request", head_repository={"full_name": "guest/apollo"},
+                   head_sha=HEAD, run_attempt=2, conclusion="success", html_url="url")
+        self.assertEqual(7, events.identify(self.api, run, contributors=True)[1]["number"])
+        self.assertIsNone(events.identify(self.api, run))
+        self.assertIsNone(events.identify(self.api, dict(run, head_sha=BASE_SHA), contributors=True))
+
+    def test_posts_one_comment_review_pinned_to_head_even_on_failing_ci(self):
+        self.checks.return_value = False
+        self.prepare()
+        self.assertTrue(self.publish("findings", "docs/guide.md:3 describes the old default."))
+        endpoint, payload = self.api.writes.pop()
+        self.assertEqual(("pulls/7/reviews", "COMMENT", HEAD), (endpoint, payload["event"], payload["commit_id"]))
+        self.api.reviews.append({"id": 25, "state": "COMMENTED", "body": payload["body"],
+                                 "user": {"type": "User", "login": "spoof"}})
+        self.assertTrue(contributor.needs_review(self.api, events.destination(self.api.pr, contributors=True), True))
+        self.api.reviews.append(dict(self.api.reviews[0], user={"type": "Bot", "login": WRITER}))
+        self.assertFalse(contributor.prepare(self.api, 7, HEAD, self.folder))
+        self.assertTrue(self.publish("findings", "duplicate"))
+        self.assertEqual([], self.api.writes)
+
+    def test_clean_waits_for_current_checks_threads_and_posts_fixed_handoff(self):
+        self.checks.return_value = False
+        self.prepare()
+        self.assertTrue(self.publish("clean"))
+        self.assertEqual([], self.api.writes)
+        ticket = events.destination(self.api.pr, contributors=True)
+        self.assertFalse(contributor.needs_review(self.api, ticket, False))
+        self.checks.return_value = True
+        self.api.threads = GitHubFixture().threads
+        self.prepare()
+        self.assertTrue(self.publish("clean"))
+        self.assertEqual([], self.api.writes)
+        self.api.threads.clear()
+        self.assertTrue(contributor.needs_review(self.api, ticket, False))
+        self.prepare()
+        self.assertTrue(self.publish("clean"))
+        self.assertTrue(self.api.writes[0][1]["body"].startswith("Ready for a maintainer's final review."))
+
+    def test_changed_head_draft_and_incomplete_assessment_cannot_publish(self):
+        self.prepare()
+        for verdict in ("fix", "retry", "incomplete", "approve"):
+            with self.assertRaises(ValueError):
+                self.publish(verdict)
+        with patch.dict(self.api.pr, {"draft": True}):
+            self.publish("clean")
+        with patch.dict(self.api.pr["head"], {"sha": "b" * 40}):
+            self.publish("clean")
+        with patch.dict(self.api.pr, {"title": "new scope"}):
+            self.assertFalse(self.publish("clean"))
+        self.assertEqual([], self.api.writes)
 
 
 class ForkPush(unittest.TestCase):
