@@ -118,16 +118,43 @@ def edit_files(edits, sources):
     return result
 
 
+def fork_ssh_command(api, root, key):
+    if not key or not key.strip():
+        raise ValueError(f"Missing fork deploy key for {api.repo}. Check the environment secret "
+                         "and its mapping in both PR Steward workflows.")
+    private = root / "deploy"
+    private.touch(mode=0o600)
+    private.write_text(key.rstrip() + "\n")
+    hosts = root / "known_hosts"
+    hosts.write_text("".join("github.com " + k + "\n" for k in api.request("meta")["ssh_keys"]))
+    return shlex.join([
+        "ssh", "-F", "/dev/null", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+        "-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlias=github.com",
+        "-o", f"UserKnownHostsFile={hosts}", "-i", str(private), "-p", "443",
+    ])
+
+
+def verify_fork_key(api, repo, key):
+    """Authenticate to GitHub's push service without changing any remote refs."""
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {"PATH": os.environ["PATH"], "HOME": tmp, "GIT_CONFIG_NOSYSTEM": "1",
+               "GIT_TERMINAL_PROMPT": "0", "GIT_SSH_COMMAND": fork_ssh_command(api, Path(tmp), key)}
+        for args in (
+            ["init", "--bare", "-q"],
+            ["fetch", "--no-tags", "--depth=1", f"https://github.com/{repo}.git", "HEAD"],
+            ["push", "--dry-run", f"ssh://git@ssh.github.com:443/{repo}.git",
+             "FETCH_HEAD:refs/heads/pr-steward-key-check"],
+        ):
+            subprocess.run(["git", *args], cwd=tmp, env=env, check=True, timeout=120)
+    print(f"SSH push dry run succeeded for {repo}. No remote refs were updated.")
+
+
 def push_fork(api, ticket, merge_base, edits, message, key):
     """Use only public Git objects. No checkout, PR hooks, filters, or tests run here."""
     repo, ref, old = ticket["repo"], ticket["ref"], ticket["head"]
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        private = root / "deploy"
-        private.touch(mode=0o600)
-        private.write_text(key.rstrip() + "\n")
-        hosts = root / "known_hosts"
-        hosts.write_text("".join("github.com " + k + "\n" for k in api.request("meta")["ssh_keys"]))
+        ssh_command = fork_ssh_command(api, root, key)
         hooks = root / "hooks"
         hooks.mkdir()
         # receive-pack compares the advertised remote OID again when it updates
@@ -183,10 +210,6 @@ def push_fork(api, ticket, merge_base, edits, message, key):
         tree = git("write-tree").decode().strip()
         new = git("commit-tree", tree, "-p", old, payload=message.encode()).decode().strip()
         env["STEWARD_NEW"] = new
-        env["GIT_SSH_COMMAND"] = shlex.join([
-            "ssh", "-F", "/dev/null", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
-            "-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlias=github.com",
-            "-o", f"UserKnownHostsFile={hosts}", "-i", str(private), "-p", "443",
-        ])
+        env["GIT_SSH_COMMAND"] = ssh_command
         git("push", f"ssh://git@ssh.github.com:443/{repo}.git", f"{new}:refs/heads/{ref}")
         return new

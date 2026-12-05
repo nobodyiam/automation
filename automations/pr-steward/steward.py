@@ -26,7 +26,7 @@ import sys
 
 import contributor
 from events import AUTHOR, BASE, CONTROLLER, FORK, PROJECT_DIR, destination, identify
-from github_io import GitHub, InvalidReplacement, UnpublishableEdit, fetch_evidence, push_fork
+from github_io import GitHub, InvalidReplacement, UnpublishableEdit, fetch_evidence, push_fork, verify_fork_key
 from project import dispatch_input, write_prompt
 from review import (
     awaiting_decision, ci_evidence, conversation, decision_tag, discussion_digest, existing_clean_review,
@@ -60,6 +60,8 @@ def load_run(api):
     fork = api.request(f"repos/{FORK}")
     if (fork["full_name"] != FORK or not fork["fork"] or (fork.get("parent") or {}).get("full_name") != BASE):
         raise ValueError("The configured feature fork does not belong to the upstream repository")
+    if pointer is None:
+        return None, final_only, attempt
     run = {"webhook": pointer} if isinstance(pointer, dict) else api.get("actions/runs/" + pointer)
     return run, final_only, attempt
 
@@ -297,7 +299,7 @@ def fix(api, ticket, event, merge_base, plan):
     trailer = "Steward-event: " + event["id"] + "\nSteward-feedback: " + feedback_key(event)
     if destination(api.get(f"pulls/{number}")) != ticket:
         raise ValueError("PR changed during publication")
-    push_fork(api, ticket, merge_base, plan["edits"], title + "\n\n" + trailer, os.environ["FORK_DEPLOY_KEY"])
+    push_fork(api, ticket, merge_base, plan["edits"], title + "\n\n" + trailer, os.environ.get("FORK_DEPLOY_KEY"))
 
 
 def resolution_replies(plan, threads, expected, repo):
@@ -494,6 +496,12 @@ def recover(api, run, final_only, attempt):
 
 if __name__ == "__main__":
     api = GitHub(BASE)
+    if sys.argv[1] == "verify-fork-key":
+        run, _, _ = load_run(api)
+        if run is not None:
+            raise ValueError("Expected a fork key verification dispatch")
+        verify_fork_key(api, FORK, os.environ.get("FORK_DEPLOY_KEY"))
+        sys.exit(0)
     folder = Path(os.environ["RUNNER_TEMP"]) / "steward"
     folder.mkdir(exist_ok=True)
     if sys.argv[1] == "fetch-evidence":
