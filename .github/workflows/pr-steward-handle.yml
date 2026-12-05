@@ -30,6 +30,9 @@ on:
       environment:
         required: true
         type: string
+      fork_push_secret:
+        required: true
+        type: string
       review_head:
         required: false
         type: string
@@ -41,8 +44,6 @@ on:
         required: true
       # The caller passes these names. Their values belong to the protected job environment.
       PR_STEWARD_UPSTREAM_APP_PRIVATE_KEY:
-        required: true
-      PR_STEWARD_FORK_PUSH_SSH_PRIVATE_KEY:
         required: true
 permissions: {}
 env:
@@ -204,7 +205,7 @@ jobs:
           THREAD_RESOLUTION_TOKEN: ${{ steps.resolver.outputs.token }}
           PR_STEWARD_BOT_LOGIN: ${{ format('{0}[bot]', steps.upstream.outputs.app-slug) }}
           CONTROLLER_ACTIONS_TOKEN: ${{ github.token }}
-          FORK_DEPLOY_KEY: ${{ secrets.PR_STEWARD_FORK_PUSH_SSH_PRIVATE_KEY }}
+          FORK_DEPLOY_KEY: ${{ secrets[inputs.fork_push_secret] }}
         run: python3 automations/pr-steward/steward.py publish
       - if: steps.publish.outputs.skip_receipt != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

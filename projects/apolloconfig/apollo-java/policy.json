@@ -1,0 +1,28 @@
+{
+  "upstream": "apolloconfig/apollo-java",
+  "review_contributors": true,
+  "fork_push_secret": "PR_STEWARD_APOLLO_JAVA_FORK_PUSH_SSH_PRIVATE_KEY",
+  "fork_name": "apollo-java",
+  "environment": "pr-steward-apollo",
+  "receipt_prefix": "apollo-java-pr-steward",
+  "ci_workflows": [
+    "build",
+    "license",
+    "cla"
+  ],
+  "required_checks": [
+    "license",
+    "CLAssistant",
+    "compat-api",
+    "compat-spring-boot-spring-boot-2.7-jdk8",
+    "compat-spring-boot-spring-boot-3.3-jdk17",
+    "compat-spring-boot-spring-boot-4.0-jdk17",
+    "compat-spring-spring-3.1.1-jdk8",
+    "compat-spring-spring-6.1-jdk17",
+    "compile-matrix (17)",
+    "compile-matrix (11)",
+    "compile-matrix (8)",
+    "unit-integration-pr",
+    "code-style-check"
+  ]
+}

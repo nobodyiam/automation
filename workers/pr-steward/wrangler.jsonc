@@ -5,11 +5,12 @@
   "workers_dev": true,
   "preview_urls": false,
   "vars": {
-    "SOURCE_REPOSITORY": "apolloconfig/apollo",
-    "SOURCE_REPOSITORY_ID": "53127403",
+    "REPOSITORIES": {
+      "53127403": { "source": "apolloconfig/apollo", "fork": "nobodyiam/apollo" },
+      "544339452": { "source": "apolloconfig/apollo-java", "fork": "nobodyiam/apollo-java" }
+    },
     "INSTALLATION_ID": "187075479",
     "CONTRIBUTOR": "nobodyiam",
-    "FEATURE_FORK": "nobodyiam/apollo",
     "BOT_LOGIN": "apolloconfig-pr-steward[bot]",
     "CONTROLLER": "nobodyiam/automation",
     "CONTROLLER_BRANCH": "main",

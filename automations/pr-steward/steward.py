@@ -21,14 +21,13 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 
 import contributor
 from events import AUTHOR, BASE, CONTROLLER, FORK, PROJECT_DIR, destination, identify
 from github_io import GitHub, InvalidReplacement, UnpublishableEdit, fetch_evidence, push_fork
-from project import dispatch_input
+from project import dispatch_input, write_prompt
 from review import (
     awaiting_decision, ci_evidence, conversation, decision_tag, discussion_digest, existing_clean_review,
     inline_digest, marker, ready_checks, ready_receipt, review_in_progress, review_state, safe_text, thread_fix_tag,
@@ -256,7 +255,7 @@ def prepare(api, run, final_only, folder, attempt=0):
         if not final and event["kind"] == "ci":
             evidence["failures"] = ci_evidence(api, event)
         save(folder / "review.json", evidence)
-        shutil.copyfile(PROJECT_DIR / "prompt.md", folder / "prompt.md")
+        write_prompt(PROJECT_DIR, "prompt.md", folder / "prompt.md")
         output("model", "true")
     if plan:
         save(folder / "plan.json", plan)

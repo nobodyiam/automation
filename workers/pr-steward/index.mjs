@@ -21,13 +21,13 @@ function positive(value) {
 }
 
 export function pointerFor(event, delivery, payload, env) {
-  if (String(payload.installation?.id) !== env.INSTALLATION_ID ||
-      String(payload.repository?.id) !== env.SOURCE_REPOSITORY_ID ||
-      payload.repository?.full_name !== env.SOURCE_REPOSITORY) return null;
+  const project = env.REPOSITORIES[payload.repository?.id];
+  if (String(payload.installation?.id) !== env.INSTALLATION_ID || !positive(payload.repository?.id) ||
+      !project || payload.repository.full_name !== project.source) return null;
   const { action, pull_request: pr, issue, sender } = payload;
   const contributor = pr?.user?.login && pr.user.login !== env.CONTRIBUTOR;
   if (pr && (contributor ? pr.draft || !pr.head?.repo?.full_name :
-      pr.head?.repo?.full_name !== env.FEATURE_FORK)) return null;
+      pr.head?.repo?.full_name !== project.fork)) return null;
   const common = { event, delivery };
   if (Object.hasOwn(feedbackActions, event)) {
     if (!feedbackActions[event].includes(action)) return null;
@@ -58,13 +58,16 @@ export function pointerFor(event, delivery, payload, env) {
 }
 
 export async function deliver(message, env, send = fetch) {
-  const { pointer, observe } = message;
+  // Messages queued before multi-repository routing could only come from apolloconfig/apollo.
+  const { pointer, observe, repositoryId = 53127403 } = message;
+  const project = env.REPOSITORIES[repositoryId];
+  if (!positive(repositoryId) || !project) throw new Error("Unknown queued repository");
   const response = await send(`https://api.github.com/repos/${env.CONTROLLER}/actions/workflows/pr-steward.yml/dispatches`, {
     method: "POST", redirect: "manual",
     headers: { Authorization: `Bearer ${env.DISPATCH_TOKEN}`, Accept: "application/vnd.github+json",
       "Content-Type": "application/json", "User-Agent": "apollo-pr-steward-webhook" },
     body: JSON.stringify({ ref: env.CONTROLLER_BRANCH, inputs: {
-      source_repository: env.SOURCE_REPOSITORY, webhook_event: JSON.stringify(pointer),
+      source_repository: project.source, webhook_event: JSON.stringify(pointer),
       observe_only: String(observe || env.OBSERVE_ONLY !== "false"),
     } }),
   });
@@ -89,7 +92,7 @@ export default {
     if (!payload || typeof payload !== "object") return new Response(null, { status: 400 });
     const pointer = pointerFor(event, delivery, payload, env);
     if (!pointer) return new Response(null, { status: 204 });
-    await env.EVENTS.send({ pointer, observe: env.OBSERVE_ONLY !== "false" });
+    await env.EVENTS.send({ repositoryId: payload.repository.id, pointer, observe: env.OBSERVE_ONLY !== "false" });
     return new Response(null, { status: 202 });
   },
   async queue(batch, env) {

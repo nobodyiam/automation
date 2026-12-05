@@ -1,6 +1,7 @@
 {
   "upstream": "apolloconfig/apollo",
   "review_contributors": true,
+  "fork_push_secret": "PR_STEWARD_FORK_PUSH_SSH_PRIVATE_KEY",
   "fork_name": "apollo",
   "environment": "pr-steward-apollo",
   "receipt_prefix": "apollo-pr-steward",
