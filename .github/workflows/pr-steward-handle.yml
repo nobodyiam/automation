@@ -33,6 +33,9 @@ on:
       fork_push_secret:
         required: true
         type: string
+      verify_fork_key:
+        type: boolean
+        default: false
       review_head:
         required: false
         type: string
@@ -45,6 +48,10 @@ on:
       # The caller passes these names. Their values belong to the protected job environment.
       PR_STEWARD_UPSTREAM_APP_PRIVATE_KEY:
         required: true
+      PR_STEWARD_FORK_PUSH_SSH_PRIVATE_KEY:
+        required: true
+      PR_STEWARD_APOLLO_JAVA_FORK_PUSH_SSH_PRIVATE_KEY:
+        required: true
 permissions: {}
 env:
   VERIFIED_HEAD: ${{ inputs.review_head }}
@@ -54,7 +61,25 @@ env:
   PYTHONDONTWRITEBYTECODE: '1'
 
 jobs:
+  verify-fork-key:
+    if: inputs.verify_fork_key
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          FORK_DEPLOY_KEY: ${{ secrets[inputs.fork_push_secret] }}
+        run: python3 automations/pr-steward/steward.py verify-fork-key
+
   prepare:
+    if: ${{ !inputs.verify_fork_key }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: ${{ inputs.environment }}

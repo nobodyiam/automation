@@ -15,7 +15,10 @@
 #
 
 name: PR Steward
-run-name: ${{ github.event_name == 'workflow_dispatch' && format('{0} · {1} · {2} (attempt {3})', inputs.source_repository, inputs.source_run_id || fromJSON(inputs.webhook_event || '{}').delivery, inputs.final_only && 'readiness' || 'event', inputs.attempt) || github.event.pull_request.title }}
+run-name: >-
+  ${{ inputs.verify_fork_key && format('{0} · verify fork key', inputs.source_repository)
+      || github.event_name == 'workflow_dispatch' && format('{0} · {1} · {2} (attempt {3})', inputs.source_repository, inputs.source_run_id || fromJSON(inputs.webhook_event || '{}').delivery, inputs.final_only && 'readiness' || 'event', inputs.attempt)
+      || github.event.pull_request.title }}
 
 on:
   pull_request:
@@ -36,6 +39,10 @@ on:
       webhook_event:
         description: Verified App webhook object identifiers
         type: string
+      verify_fork_key:
+        description: Test SSH push access to the configured fork without updating any refs (omit event inputs)
+        type: boolean
+        default: false
       observe_only:
         description: Log the route without running assessment or publication
         type: boolean
@@ -94,7 +101,7 @@ jobs:
 
   route:
     needs: select
-    if: needs.select.outputs.enabled == 'true'
+    if: needs.select.outputs.enabled == 'true' && !inputs.verify_fork_key
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: ${{ needs.select.outputs.environment }}
@@ -129,9 +136,12 @@ jobs:
         run: python3 automations/pr-steward/steward.py route
 
   handle:
-    name: "PR #${{ needs.route.outputs.number }} · ${{ needs.route.outputs.reason }}"
+    name: >-
+      ${{ inputs.verify_fork_key && 'Verify fork key' || format('PR #{0} · {1}', needs.route.outputs.number, needs.route.outputs.reason) }}
     needs: [select, route]
-    if: needs.route.outputs.number != '' && !inputs.observe_only
+    if: >-
+      !cancelled() && needs.select.result == 'success' && !inputs.observe_only &&
+      (inputs.verify_fork_key || (needs.route.result == 'success' && needs.route.outputs.number != ''))
     concurrency:
       group: steward-${{ inputs.source_repository }}-pr-${{ needs.route.outputs.number }}
       queue: max
@@ -145,8 +155,11 @@ jobs:
       repo: ${{ needs.select.outputs.repo }}
       environment: ${{ needs.select.outputs.environment }}
       fork_push_secret: ${{ needs.select.outputs.fork_push_secret }}
+      verify_fork_key: ${{ inputs.verify_fork_key }}
       number: ${{ needs.route.outputs.number }}
       review_head: ${{ needs.route.outputs.review_head }}
     secrets:
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       PR_STEWARD_UPSTREAM_APP_PRIVATE_KEY: ${{ secrets.PR_STEWARD_UPSTREAM_APP_PRIVATE_KEY }}
+      PR_STEWARD_FORK_PUSH_SSH_PRIVATE_KEY: ${{ secrets.PR_STEWARD_FORK_PUSH_SSH_PRIVATE_KEY }}
+      PR_STEWARD_APOLLO_JAVA_FORK_PUSH_SSH_PRIVATE_KEY: ${{ secrets.PR_STEWARD_APOLLO_JAVA_FORK_PUSH_SSH_PRIVATE_KEY }}

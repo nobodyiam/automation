@@ -87,6 +87,10 @@ def dispatch_input(payload, controller, ref):
     args = payload["inputs"]
     run_id, webhook = args.get("source_run_id"), args.get("webhook_event")
     attempt = int(args.get("attempt") or 0)
+    if args.get("verify_fork_key") == "true":
+        if run_id or webhook or attempt or args.get("observe_only") == "true" or args.get("final_only") == "true":
+            raise ValueError("Fork key verification cannot be combined with PR event processing")
+        return args["source_repository"], None, False, 0
     if bool(run_id) == bool(webhook) or not 0 <= attempt <= 2:
         raise ValueError("Expected one event source and a valid retry number")
     if run_id and not re.fullmatch(r"[1-9][0-9]{0,19}", run_id):
@@ -105,6 +109,9 @@ def main():
         for name, value in (("owner", owner), ("repo", repo), ("environment", policy["environment"]),
                             ("fork_push_secret", policy["fork_push_secret"]), ("enabled", str(enabled).lower())):
             print(f"{name}={value}", file=out)
+    if pointer is None:
+        print(f"Checking {policy['fork_push_secret']} for {source} in {policy['environment']}.")
+        return
     origin = pointer["delivery"] if isinstance(pointer, dict) else pointer
     print(f"Received {source} event {origin}. Automated handling is {'enabled' if enabled else 'paused'}.")
 

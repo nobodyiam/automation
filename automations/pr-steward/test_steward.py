@@ -30,7 +30,7 @@ from unittest.mock import Mock, patch
 with patch.dict(os.environ, {"GITHUB_REPOSITORY": "contributor/automation", "SOURCE_REPOSITORY": "apolloconfig/apollo"}):
     import events
 from events import AUTHOR, BASE, CONTROLLER, FORK
-from github_io import InvalidReplacement, UnpublishableEdit, edit_files, fetch_evidence, push_fork
+from github_io import InvalidReplacement, UnpublishableEdit, edit_files, fetch_evidence, push_fork, verify_fork_key
 import contributor
 import project
 import review
@@ -120,6 +120,31 @@ class GitHubFixture:
 
 
 class Projects(unittest.TestCase):
+    def test_profile_keys_are_explicitly_passed_to_the_reusable_workflow(self):
+        workflows = project.PROJECTS.parent / ".github" / "workflows"
+        caller = (workflows / "pr-steward.yml").read_text().split("  handle:\n", 1)[1]
+        worker = (workflows / "pr-steward-handle.yml").read_text()
+        for profile in project.PROJECTS.glob("*/*/policy.json"):
+            key = json.loads(profile.read_text())["fork_push_secret"]
+            with self.subTest(profile=profile):
+                self.assertIn(f"      {key}: ${{{{ secrets.{key} }}}}", caller.splitlines())
+                self.assertIn(f"      {key}:\n", worker.split("permissions: {}", 1)[0])
+        binding = "FORK_DEPLOY_KEY: ${{ secrets[inputs.fork_push_secret] }}"
+        self.assertIn(binding, worker.split("  verify-fork-key:\n")[1].split("  prepare:\n")[0])
+        self.assertIn(binding, worker.split("  publish:\n")[1].split("  publish-contributor:\n")[0])
+        self.assertEqual(2, worker.count("FORK_DEPLOY_KEY:"))
+
+    def test_fork_key_verification_is_separate_from_event_processing(self):
+        args = {"verify_fork_key": "true", "source_repository": BASE}
+        request = {"repository": {"full_name": CONTROLLER, "default_branch": "main"}, "inputs": args}
+        self.assertEqual((BASE, None, False, 0), project.dispatch_input(request, CONTROLLER, "refs/heads/main"))
+        with self.assertRaises(ValueError):
+            project.dispatch_input(request, CONTROLLER, "refs/heads/feature")
+        for field, value in (("webhook_event", "{}"), ("source_run_id", "1"), ("observe_only", "true"),
+                             ("final_only", "true"), ("attempt", "1")):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                project.dispatch_input(dict(request, inputs={**args, field: value}), CONTROLLER, "refs/heads/main")
+
     def test_only_checked_in_source_profiles_can_select_credentials(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -932,6 +957,21 @@ class ForkPush(unittest.TestCase):
         wrapper = self.bin / "git"
         wrapper.write_text(script)
         wrapper.chmod(0o700)
+
+    def test_empty_key_fails_before_any_git_or_api_calls(self):
+        with patch("github_io.subprocess.run") as git:
+            for key in (None, "", " \n"):
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, "Missing fork deploy key"):
+                    push_fork(self.api, self.ticket, self.parent, self.edits, "docs: fix guide", key)
+            git.assert_not_called()
+        self.api.request.assert_not_called()
+
+    def test_verifying_push_access_leaves_all_refs_unchanged(self):
+        self.use_local_transport()
+        self.git("symbolic-ref", "HEAD", "refs/heads/topic", cwd=self.remote)
+        before = self.git("show-ref", cwd=self.remote)
+        verify_fork_key(self.api, FORK, "test only")
+        self.assertEqual(before, self.git("show-ref", cwd=self.remote))
 
     def test_push_preserves_the_parent_and_updates_the_existing_ref(self):
         self.use_local_transport()

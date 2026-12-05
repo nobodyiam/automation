@@ -13,7 +13,7 @@ pass, the PR is mergeable and outstanding review threads are resolved. New commi
 receive a fresh assessment. Duplicate deliveries share a per-PR queue and a bot-authored
 receipt for the head and base branch. Contributor reviews have their own schema and
 publisher. The publisher's upstream token can post PR reviews and read checks. Only
-the owner's fix publisher has access to the fork deploy key.
+the owner's fix publisher uses a fork deploy key during PR processing.
 
 The workflow runs on the default branch of this automation repository. Upstream PRs, the contributor's feature branches, and the controller can all have different default branches.
 
@@ -47,6 +47,15 @@ Each installation token is scoped to the selected upstream. The owner publisher 
 `PR_STEWARD_FORK_PUSH_SSH_PRIVATE_KEY` for Apollo or
 `PR_STEWARD_APOLLO_JAVA_FORK_PUSH_SSH_PRIVATE_KEY` for the Java SDK.
 Each public key is registered only on the corresponding feature fork.
+Declare each profile's secret name in `pr-steward-handle.yml` and pass it under
+the same name in the `handle` job of `pr-steward.yml`. Keep the values in the
+protected environment. Only the selected key is bound to `FORK_DEPLOY_KEY`.
+
+To verify a project's deploy key, dispatch `pr-steward.yml` on the default
+branch with `source_repository` and `verify_fork_key=true` only. The reusable
+workflow checks the fork's parent and uses the publisher's SSH settings to run
+`git push --dry-run`. This checks access to GitHub's push service without
+creating a branch, processing PR feedback or testing branch protection rules.
 
 The Actions title includes the webhook delivery ID or original run ID and the retry number. The routing job logs the event and workflow path. Separate comments and failed CI attempts queue independently on the same PR. The publisher verifies the latest head and discussion. Bot-authored receipts and commit trailers identify previously applied replies and fixes. A silent skip has a private seven-day receipt scoped to the assessed head, event, discussion and controller version. An edit or a new head can therefore get a new assessment. Background readiness failures stay in Actions. Repeated processing failures for actionable feedback produce one public handoff per PR, failing stage and deployed controller version.
 
