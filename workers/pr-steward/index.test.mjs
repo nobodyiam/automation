@@ -6,12 +6,16 @@ import worker, { deliver, pointerFor } from "./index.mjs";
 const delivery = "be9a96e9-aab2-4ea8-b107-8eada8e52db9";
 const sha = "a".repeat(40);
 const env = {
-  SOURCE_REPOSITORY: "team/project", SOURCE_REPOSITORY_ID: "1", INSTALLATION_ID: "2",
+  REPOSITORIES: {
+    1: { source: "team/project", fork: "author/project" },
+    2: { source: "team/java", fork: "author/java" },
+  },
+  INSTALLATION_ID: "2",
   CONTROLLER: "author/automation", CONTROLLER_BRANCH: "main", CONTRIBUTOR: "author",
-  FEATURE_FORK: "author/project", BOT_LOGIN: "steward[bot]", WEBHOOK_SECRET: "unit-test",
+  BOT_LOGIN: "steward[bot]", WEBHOOK_SECRET: "unit-test",
 };
-const base = { installation: { id: 2 }, repository: { id: 1, full_name: env.SOURCE_REPOSITORY } };
-const pr = { number: 7, user: { login: "author" }, head: { repo: { full_name: env.FEATURE_FORK }, sha } };
+const base = { installation: { id: 2 }, repository: { id: 1, full_name: env.REPOSITORIES[1].source } };
+const pr = { number: 7, user: { login: "author" }, head: { repo: { full_name: env.REPOSITORIES[1].fork }, sha } };
 const sender = { login: "reviewer", id: 3, node_id: "U_reviewer" };
 const comment = { ...base, action: "created", pull_request: pr, sender,
   comment: { id: 42, body: "review content", user: sender } };
@@ -31,7 +35,7 @@ test("validates exact bytes before accepting any event and waits for durable rec
   assert.equal((await worker.fetch(post("ping", {}), bindings)).status, 204);
   assert.equal(queued.length, 0);
   assert.equal((await worker.fetch(post(inline, comment), bindings)).status, 202);
-  assert.deepEqual(queued, [{ pointer: { event: inline, delivery, number: 7, id: 42, sender: 3,
+  assert.deepEqual(queued, [{ repositoryId: 1, pointer: { event: inline, delivery, number: 7, id: 42, sender: 3,
     sender_node: "U_reviewer" }, observe: true }]);
   await assert.rejects(worker.fetch(post(inline, comment), { ...env, EVENTS: { send: async () => { throw Error(); } } }));
 });
@@ -75,16 +79,16 @@ test("dispatches to the configured controller, preserves observation across cuto
     return new Response(null, { status: 204 });
   };
   for (const [observe, flag] of [[true, "false"], [false, "true"], [false, "false"]]) {
-    await deliver({ pointer, observe }, { ...env, OBSERVE_ONLY: flag }, send);
+    await deliver({ repositoryId: 1, pointer, observe }, { ...env, OBSERVE_ONLY: flag }, send);
   }
   assert.deepEqual(matches, ["true", "true", "false"]);
   for (const status of [302, 403]) {
-    await assert.rejects(deliver({ pointer, observe: true }, env, async () => new Response(null, { status })));
+    await assert.rejects(deliver({ repositoryId: 1, pointer, observe: true }, env, async () => new Response(null, { status })));
   }
 });
 
 test("delivers contributor lifecycle events for the exact head, including same-repo branches", async () => {
-  for (const source of ["guest/fork", env.SOURCE_REPOSITORY]) {
+  for (const source of ["guest/fork", env.REPOSITORIES[1].source]) {
     const guest = { ...pr, draft: false, user: { login: "guest" }, head: { sha, repo: { full_name: source } } };
     const queued = [];
     const bindings = { ...env, EVENTS: { send: async message => queued.push(message.pointer) } };
@@ -104,4 +108,27 @@ test("delivers contributor lifecycle events for the exact head, including same-r
     assert.equal(pick(inline, { ...feedback, sender: { ...sender, login: env.BOT_LOGIN },
       comment: { id: 42, user: { login: env.BOT_LOGIN } } }), null);
   }
+});
+
+test("keeps both projects distinct through queue delivery and rejects mismatched names and forks", async () => {
+  const queued = [];
+  const bindings = { ...env, EVENTS: { send: async value => queued.push(value) } };
+  const repository = { id: 2, full_name: env.REPOSITORIES[2].source };
+  const second = { ...comment, repository,
+    pull_request: { ...pr, head: { sha, repo: { full_name: env.REPOSITORIES[2].fork } } } };
+  for (const payload of [comment, second]) {
+    assert.equal((await worker.fetch(post(inline, payload), bindings)).status, 202);
+  }
+  assert.equal((await worker.fetch(post(inline, { ...comment, repository }), bindings)).status, 204);
+  assert.equal((await worker.fetch(post(inline, { ...second, repository: { ...repository, id: 1 } }), bindings)).status, 204);
+  const dispatched = [];
+  const send = async (_, options) => {
+    dispatched.push(JSON.parse(options.body).inputs.source_repository);
+    return new Response(null, { status: 204 });
+  };
+  for (const message of queued.reverse()) await deliver(message, env, send);
+  const legacy = { ...env, REPOSITORIES: { 53127403: { source: "apolloconfig/apollo" } } };
+  await deliver({ pointer: queued[0].pointer, observe: true }, legacy, send);
+  await assert.rejects(deliver({ ...queued[0], repositoryId: 42 }, env, send));
+  assert.deepEqual(dispatched, ["team/java", "team/project", "apolloconfig/apollo"]);
 });

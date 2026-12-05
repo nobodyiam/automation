@@ -135,6 +135,22 @@ class Projects(unittest.TestCase):
             with self.assertRaises(ValueError):
                 project.load_project("team/second", root)
 
+    def test_java_selects_its_own_key_checks_and_sdk_guidance_for_both_modes(self):
+        directory, policy = project.load_project("apolloconfig/apollo-java")
+        self.assertEqual("apollo-java", policy["fork_name"])
+        self.assertTrue(policy["review_contributors"])
+        self.assertNotEqual(events.POLICY["fork_push_secret"], policy["fork_push_secret"])
+        self.assertNotEqual(events.POLICY["receipt_prefix"], policy["receipt_prefix"])
+        self.assertTrue({"CLAssistant", "compat-api", "compile-matrix (8)"} <= set(policy["required_checks"]))
+        self.assertNotIn("build (21)", policy["required_checks"])
+        with tempfile.TemporaryDirectory() as tmp:
+            prompt = Path(tmp) / "prompt.md"
+            for mode in ("prompt.md", "contributor-review.md"):
+                project.write_prompt(directory, mode, prompt)
+                self.assertIn("source.git", prompt.read_text())
+                self.assertIn("ConfigData", prompt.read_text())
+                self.assertNotIn("Portal OpenAPI", prompt.read_text())
+
     def test_paused_private_controller_accepts_receipts_without_publication_credentials(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

@@ -39,6 +39,12 @@ def load_project(source, root=PROJECTS):
     return directory, policy
 
 
+def write_prompt(directory, filename, output):
+    instructions = (Path(__file__).parent / filename).read_text(encoding="utf-8")
+    guidance = (directory / "review.md").read_text(encoding="utf-8")
+    output.write_text(instructions + "\n" + guidance, encoding="utf-8")
+
+
 def parse_webhook(raw):
     """Only identifiers cross the dispatch boundary. API objects are fetched by the worker."""
     if len(raw) > 1024:
@@ -97,7 +103,7 @@ def main():
     enabled = source in os.environ.get("ACTIVE_PROJECTS", "").split()
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
         for name, value in (("owner", owner), ("repo", repo), ("environment", policy["environment"]),
-                            ("enabled", str(enabled).lower())):
+                            ("fork_push_secret", policy["fork_push_secret"]), ("enabled", str(enabled).lower())):
             print(f"{name}={value}", file=out)
     origin = pointer["delivery"] if isinstance(pointer, dict) else pointer
     print(f"Received {source} event {origin}. Automated handling is {'enabled' if enabled else 'paused'}.")

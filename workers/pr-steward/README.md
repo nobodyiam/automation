@@ -21,8 +21,10 @@ On the GitHub App registration, enable the webhook, set the HTTPS URL and shared
 secret, keep TLS verification enabled and subscribe to Pull requests, Pull
 request reviews, Pull request review comments, Pull request review threads, Issue comments, Workflow runs,
 Check runs and Statuses. Approve installation changes if GitHub requests them.
-The installation and repository IDs in `wrangler.jsonc` bind the ingress to
-this installation. Contributor PRs trigger a review on open, reopen, synchronize,
+Select both `apollo` and `apollo-java` in the App installation. The
+`REPOSITORIES` map in `wrangler.jsonc` binds each numeric repository ID to
+its upstream name and feature fork. The queue carries the verified ID so
+identical PR numbers on different upstreams reach the right controller profile. Contributor PRs trigger a review on open, reopen, synchronize,
 base retarget and transition out of draft. Completed CI and reviews can wake a deferred
 ready notice. The Pull request review threads subscription also wakes it when the final
 thread is resolved without another commit or CI event. Keep the model credentials and fork deploy key in Actions.

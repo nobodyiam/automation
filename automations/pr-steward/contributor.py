@@ -1,9 +1,9 @@
 """Review a contributor's public diff and publish one advisory review at its verified head."""
 
 import json
-import shutil
 
 from events import AUTHOR, PROJECT_DIR, destination
+from project import write_prompt
 from review import (
     conversation, discussion_digest, marker, ready_checks, review_in_progress, review_state,
     safe_text, was_sent,
@@ -88,7 +88,7 @@ def prepare(api, number, head, folder):
                 "unresolved_threads": threads, "conversation_and_reviews": discussion}
     for name, data in (("ticket", ticket), ("review", evidence)):
         (folder / f"{name}.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    shutil.copyfile(PROJECT_DIR / "contributor-review.md", folder / "prompt.md")
+    write_prompt(PROJECT_DIR, "contributor-review.md", folder / "prompt.md")
     return True
 
 
