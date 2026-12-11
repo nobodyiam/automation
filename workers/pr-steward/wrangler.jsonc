@@ -14,7 +14,8 @@
     "BOT_LOGIN": "apolloconfig-pr-steward[bot]",
     "CONTROLLER": "nobodyiam/automation",
     "CONTROLLER_BRANCH": "main",
-    "OBSERVE_ONLY": "false"
+    "OBSERVE_ONLY": "false",
+    "CONTRIBUTOR_REVIEW_DELAY_SECONDS": "60"
   },
   "queues": {
     "producers": [{ "binding": "EVENTS", "queue": "apollo-pr-steward-events" }],

@@ -81,12 +81,14 @@ class GitHubFixture:
         self.writes = []
         self.pr_commits = []
         self.reviews = []
+        self.check_runs = []
         self.branch = {"commit": {"sha": BASE_SHA}, "protected": True,
                        "protection": {"required_status_checks": {"contexts": []}}}
 
     def get(self, path):
         values = {"branches/master": self.branch,
                   f"compare/{BASE_SHA}...{HEAD}?per_page=1": {"merge_base_commit": {"sha": BASE_SHA}},
+                  f"commits/{self.pr['head']['sha']}/check-runs?per_page=100": {"check_runs": self.check_runs},
                   "actions/workflows/pr-event-signal.yml": {"id": 123},
                   "actions/workflows/build.yml": {"id": 42}, "pulls/7": self.pr,
                   "pulls/comments/21": self.item, "issues/comments/21": self.item,
@@ -913,6 +915,108 @@ class ContributorReview(unittest.TestCase):
         with patch.dict(self.api.pr, {"title": "new scope"}):
             self.assertFalse(self.publish("clean"))
         self.assertEqual([], self.api.writes)
+
+    def test_noisy_bot_issue_comments_do_not_invalidate_contributor_publish(self):
+        self.prepare()
+        # Simulate Codecov, CLA Assistant, and CodeRabbit walkthrough arriving mid-assessment.
+        self.api.issue_comments.extend([
+            {"id": 50, "user": {"type": "Bot", "login": "codecov[bot]"},
+             "body": "## [Codecov](https://app.codecov.io/gh/apolloconfig/apollo/pull/7) Report"},
+            {"id": 51, "user": {"type": "Bot", "login": "github-actions[bot]"},
+             "body": "****CLA Assistant Lite bot**** All contributors have signed the CLA"},
+            {"id": 52, "user": {"type": "Bot", "login": "coderabbitai[bot]"},
+             "body": "<!-- coderabbit-ai-generated:v1 -->\n<!-- This is an auto-generated comment: summarize by coderabbit.ai -->"},
+        ])
+        self.assertTrue(self.publish("findings", "docs/guide.md:3 has a typo."))
+        self.assertEqual(1, len(self.api.writes))
+        # Standalone bot PR reviews still enter conversation and invalidate a stale plan.
+        self.api.writes.clear()
+        self.api.reviews.clear()
+        self.prepare()
+        self.api.reviews.append({"id": 53, "state": "COMMENTED", "user": {"type": "Bot", "login": "coderabbitai[bot]"},
+                                 "body": "<!-- coderabbit-ai-generated:v1 -->\n## Actionable comments"})
+        self.assertFalse(self.publish("findings", "stale finding"))
+        self.assertEqual([], self.api.writes)
+
+    def test_defers_while_external_ai_reviews_are_in_progress_and_wakes_on_completion(self):
+        self.checks.return_value = False
+        self.api.threads = GitHubFixture().threads
+        ticket = events.destination(self.api.pr, contributors=True)
+        now = "2099-01-01T00:00:00Z"
+        stale = "2020-01-01T00:00:00Z"
+
+        # Codex running on an earlier commit of the same PR defers contributor review.
+        codex_state = {"code_review": {"commit_sha": BASE_SHA, "status": "running"}}
+        codex_comment = {"id": 60, "user": {"type": "Bot", "login": "chatgpt-codex-connector[bot]"},
+                         "updated_at": now,
+                         "body": "<!-- codex-review-state:v1 " + json.dumps(codex_state) + " -->"}
+        self.api.issue_comments.append(codex_comment)
+        self.assertFalse(contributor.needs_review(self.api, ticket, True))
+        self.assertFalse(contributor.prepare(self.api, 7, HEAD, self.folder))
+        # Stale (>20m) progress does not block forever.
+        codex_comment["updated_at"] = stale
+        self.assertTrue(contributor.needs_review(self.api, ticket, True))
+        self.api.issue_comments.clear()
+
+        # CodeRabbit check-run in progress also defers contributor review.
+        self.api.check_runs.append({"app": {"slug": "coderabbitai"}, "status": "in_progress", "started_at": now})
+        steward.route(self.api, self.run, False)
+        self.assertFalse((self.folder / "output").exists())
+        self.assertFalse(contributor.prepare(self.api, 7, HEAD, self.folder))
+
+        # Completing the CodeRabbit check-run wakes contributor review even with failing CI and open threads.
+        self.api.check_runs[0]["status"] = "completed"
+        check_webhook = {"webhook": {"event": "check_run", "id": 81, "delivery": "test"}}
+        check = {"id": 81, "status": "completed", "app": {"slug": "coderabbitai"}, "head_sha": HEAD}
+        original_get = self.api.get
+        with patch.object(self.api, "get", side_effect=lambda p: check if p == "check-runs/81" else original_get(p)), \
+             patch.object(self.api, "list", side_effect=lambda p: [self.api.pr] if p.startswith("commits/") else GitHubFixture.list(self.api, p)):
+            steward.route(self.api, check_webhook, False)
+        self.assertIn("review_head=" + HEAD, (self.folder / "output").read_text())
+
+    def test_silent_eval_and_clean_receipts_skip_duplicate_model_runs(self):
+        self.checks.return_value = False
+        ticket = events.destination(self.api.pr, contributors=True)
+        emitted = {}
+        with patch.dict(os.environ, {"GITHUB_SHA": HEAD, "CONTROLLER_DEFAULT_BRANCH": "main",
+                                     "RECEIPT_READ_TOKEN": "read"}):
+            with patch.object(contributor, "GitHub") as client_cls:
+                controller = Mock()
+                controller.get.return_value = {"artifacts": []}
+                client_cls.return_value = controller
+                self.assertEqual("assess", contributor.prepare(self.api, 7, HEAD, self.folder))
+                steward.save(self.folder / "plan.json", {"verdict": "clean", "text": ""})
+                self.assertTrue(contributor.publish(self.api, 7, HEAD, self.folder,
+                                                    emit=lambda k, v: emitted.__setitem__(k, v)))
+                expected = steward.read(self.folder / "ticket.json")
+                eval_key = contributor.eval_receipt_key(expected)
+                clean_key = contributor.clean_receipt_key(expected)
+                self.assertEqual(eval_key, emitted["eval_receipt"])
+                self.assertEqual(clean_key, emitted["clean_receipt"])
+
+                # With eval_receipt present and checks still failing, duplicate wake-up events skip Codex.
+                origin = {"event": "workflow_dispatch", "conclusion": "success",
+                          "path": ".github/workflows/pr-steward.yml"}
+                def lookup(path):
+                    if path == f"actions/artifacts?name={eval_key}&per_page=100":
+                        return {"artifacts": [{"name": eval_key, "expired": False,
+                                               "workflow_run": {"head_sha": HEAD, "head_branch": "main", "id": 1}}]}
+                    if path == f"actions/artifacts?name={clean_key}&per_page=100":
+                        return {"artifacts": [{"name": clean_key, "expired": False,
+                                               "workflow_run": {"head_sha": HEAD, "head_branch": "main", "id": 1}}]}
+                    if path == "actions/runs/1":
+                        return origin
+                    return {"artifacts": []}
+                controller.get.side_effect = lookup
+                self.assertFalse(contributor.needs_review(self.api, ticket, False, review_completed=True))
+                self.assertFalse(contributor.prepare(self.api, 7, HEAD, self.folder))
+
+                # Once checks pass with unchanged discussion, prepare reuses clean_receipt and skips assess.
+                self.checks.return_value = True
+                self.assertTrue(contributor.needs_review(self.api, ticket, False))
+                self.assertEqual("publish", contributor.prepare(self.api, 7, HEAD, self.folder))
+                self.assertTrue(contributor.publish(self.api, 7, HEAD, self.folder))
+                self.assertTrue(self.api.writes[0][1]["body"].startswith("Ready for a maintainer's final review."))
 
 
 class ForkPush(unittest.TestCase):

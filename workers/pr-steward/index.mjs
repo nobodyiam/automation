@@ -57,6 +57,14 @@ export function pointerFor(event, delivery, payload, env) {
   return null;
 }
 
+export function delayFor(event, payload, env) {
+  const pr = payload.pull_request;
+  const contributor = pr?.user?.login && pr.user.login !== env.CONTRIBUTOR;
+  if (event !== "pull_request" || !contributor) return 0;
+  const configured = Number(env.CONTRIBUTOR_REVIEW_DELAY_SECONDS ?? 60);
+  return Number.isInteger(configured) && configured > 0 ? Math.min(configured, 900) : 0;
+}
+
 export async function deliver(message, env, send = fetch) {
   // Messages queued before multi-repository routing could only come from apolloconfig/apollo.
   const { pointer, observe, repositoryId = 53127403 } = message;
@@ -92,7 +100,10 @@ export default {
     if (!payload || typeof payload !== "object") return new Response(null, { status: 400 });
     const pointer = pointerFor(event, delivery, payload, env);
     if (!pointer) return new Response(null, { status: 204 });
-    await env.EVENTS.send({ repositoryId: payload.repository.id, pointer, observe: env.OBSERVE_ONLY !== "false" });
+    const message = { repositoryId: payload.repository.id, pointer, observe: env.OBSERVE_ONLY !== "false" };
+    const delaySeconds = delayFor(event, payload, env);
+    if (delaySeconds > 0) await env.EVENTS.send(message, { delaySeconds });
+    else await env.EVENTS.send(message);
     return new Response(null, { status: 202 });
   },
   async queue(batch, env) {

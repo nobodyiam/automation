@@ -29,9 +29,9 @@ from events import AUTHOR, BASE, CONTROLLER, FORK, PROJECT_DIR, destination, ide
 from github_io import GitHub, InvalidReplacement, UnpublishableEdit, fetch_evidence, push_fork, verify_fork_key
 from project import dispatch_input, write_prompt
 from review import (
-    awaiting_decision, ci_evidence, conversation, decision_tag, discussion_digest, existing_clean_review,
-    inline_digest, marker, ready_checks, ready_receipt, review_in_progress, review_state, safe_text, thread_fix_tag,
-    trusted_reviewer, was_sent,
+    EXTERNAL_REVIEW_APPS, EXTERNAL_REVIEW_BOTS, awaiting_decision, ci_evidence, conversation, decision_tag,
+    discussion_digest, existing_clean_review, has_verified_artifact, inline_digest, marker, ready_checks,
+    ready_receipt, review_in_progress, review_state, safe_text, thread_fix_tag, trusted_reviewer, was_sent,
 )
 
 
@@ -119,7 +119,11 @@ def route(api, run, final_only):
     pr, ticket, event = current
     if pr["user"]["login"] != AUTHOR:
         new_diff = run.get("webhook", {}).get("event") == "pull_request"
-        if not contributor.needs_review(api, ticket, new_diff):
+        review_completed = (
+            event.get("author") in EXTERNAL_REVIEW_BOTS
+            or event.get("source_app") in EXTERNAL_REVIEW_APPS
+        )
+        if not contributor.needs_review(api, ticket, new_diff, review_completed=review_completed):
             return
         reason = "contributor review"
         output("review_head", ticket["head"])
@@ -164,25 +168,7 @@ def skip_key(ticket):
 
 
 def already_skipped(ticket):
-    token = os.environ.get("RECEIPT_READ_TOKEN")
-    if not token:
-        return False
-    controller = GitHub(CONTROLLER, token)
-    name = skip_key(ticket)
-    try:
-        artifacts = controller.get(f"actions/artifacts?name={name}&per_page=100")["artifacts"]
-        for artifact in artifacts:
-            run = artifact.get("workflow_run") or {}
-            if (artifact["expired"] or artifact["name"] != name or run.get("head_sha") != os.environ["GITHUB_SHA"]
-                    or run.get("head_branch") != os.environ["CONTROLLER_DEFAULT_BRANCH"]):
-                continue
-            origin = controller.get(f"actions/runs/{run['id']}")
-            if (origin["event"] == "workflow_dispatch" and origin["conclusion"] == "success"
-                    and origin["path"].split("@")[0] == ".github/workflows/pr-steward.yml"):
-                return True
-    except (subprocess.SubprocessError, OSError, ValueError):
-        print("Skip receipt unavailable; checking the feedback again.")
-    return False
+    return has_verified_artifact(skip_key(ticket), client_cls=GitHub)
 
 
 def prepare(api, run, final_only, folder, attempt=0):
@@ -521,12 +507,15 @@ if __name__ == "__main__":
     if sys.argv[1] in {"prepare-contributor", "publish-contributor", "retry-contributor"}:
         number, head = int(os.environ["VERIFIED_PR"]), os.environ["VERIFIED_HEAD"]
         if sys.argv[1] == "prepare-contributor":
-            if contributor.prepare(api, number, head, folder):
+            mode = contributor.prepare(api, number, head, folder)
+            if mode == "assess":
                 output("model", "true")
                 output("active", "true")
-        elif sys.argv[1] == "retry-contributor" or not contributor.publish(api, number, head, folder):
+            elif mode == "publish":
+                output("active", "true")
+        elif sys.argv[1] == "retry-contributor" or not contributor.publish(api, number, head, folder, emit=output):
             run, final_only, attempt = load_run(api)
-            if attempt < 2 and contributor.live_pr(api, number, head):
+            if attempt < 1 and contributor.live_pr(api, number, head):
                 dispatch(run, final_only, attempt + 1)
         sys.exit(0)
     run, final_only, attempt = load_run(api)

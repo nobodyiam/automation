@@ -115,7 +115,7 @@ def linked_pulls(run):
             if pr.get("url") == f"https://api.github.com/repos/{BASE}/pulls/{pr['number']}"]
 
 
-def status_at_head(api, head, event_id, *, contributors=False):
+def status_at_head(api, head, event_id, *, contributors=False, source_app=None):
     pulls = api.list(f"commits/{head}/pulls?per_page=100")
     eligible = [p for p in pulls if destination(p, contributors=contributors) and p["head"]["sha"] == head]
     if not eligible:
@@ -128,7 +128,10 @@ def status_at_head(api, head, event_id, *, contributors=False):
     ticket = destination(pr, contributors=contributors)
     if not ticket or ticket["head"] != head:
         return None
-    return pr, ticket, {"kind": "status", "id": event_id}
+    event = {"kind": "status", "id": event_id}
+    if source_app:
+        event["source_app"] = source_app
+    return pr, ticket, event
 
 
 def identify_webhook(api, event, contributors):
@@ -145,7 +148,8 @@ def identify_webhook(api, event, contributors):
     if kind == "check_run":
         check = api.get(f"check-runs/{object_id}")
         if check["id"] == object_id and check["status"] == "completed" and check["app"]["slug"] != "github-actions":
-            return status_at_head(api, check["head_sha"], f"check-{object_id}", contributors=contributors)
+            return status_at_head(api, check["head_sha"], f"check-{object_id}",
+                                  contributors=contributors, source_app=check["app"]["slug"])
         return None
     if kind == "status":
         head = event["sha"]
@@ -211,7 +215,8 @@ def identify(api, run, *, contributors=False):
             if (not object_id or number or check["id"] != object_id or check["status"] != "completed"
                     or check["app"]["slug"] == "github-actions"):
                 return None
-            return status_at_head(api, check["head_sha"], f"check-{object_id}")
+            return status_at_head(api, check["head_sha"], f"check-{object_id}",
+                                  source_app=check["app"]["slug"])
         if not number or not object_id:
             return None
         pr = api.get(f"pulls/{number}")

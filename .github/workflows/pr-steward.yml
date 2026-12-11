@@ -107,6 +107,7 @@ jobs:
     environment: ${{ needs.select.outputs.environment }}
     permissions:
       contents: read
+      actions: read
     outputs:
       number: ${{ steps.route.outputs.number }}
       reason: ${{ steps.route.outputs.reason }}
@@ -131,6 +132,7 @@ jobs:
           permission-statuses: read
       - id: route
         env:
+          RECEIPT_READ_TOKEN: ${{ github.token }}
           GH_TOKEN: ${{ steps.upstream.outputs.token }}
           PR_STEWARD_BOT_LOGIN: ${{ format('{0}[bot]', steps.upstream.outputs.app-slug) }}
         run: python3 automations/pr-steward/steward.py route

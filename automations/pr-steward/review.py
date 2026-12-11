@@ -16,13 +16,15 @@
 
 """Build the review context and validate an exact-text edit against the current blobs."""
 
+from datetime import datetime, timezone
 import hashlib
 import json
+import os
 import re
 import subprocess
 
-from events import AUTHOR, BOTS, POLICY, TERMINAL_FAILURE, our_comment
-from github_io import query_string
+from events import AUTHOR, BOTS, CONTROLLER, POLICY, TERMINAL_FAILURE, our_comment
+from github_io import GitHub, query_string
 
 
 THREADS = """query($owner:String!,$repo:String!,$n:Int!,$after:String) {
@@ -38,6 +40,20 @@ THREADS = """query($owner:String!,$repo:String!,$n:Int!,$after:String) {
   } }
 }"""
 QUEUE_CHECKS = set(POLICY["required_checks"])
+EXTERNAL_REVIEW_BOTS = {"chatgpt-codex-connector[bot]", "coderabbitai[bot]"}
+EXTERNAL_REVIEW_APPS = {"coderabbitai", "chatgpt-codex-connector"}
+ACTIVE_REVIEW_STATUSES = {"queued", "pending", "running", "in_progress"}
+REVIEW_PROGRESS_TTL = 20 * 60
+CODERABBIT_PROGRESS_PATTERN = (
+    r"<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->(.*?)"
+    r"<!-- end of auto-generated comment: review in progress by coderabbit.ai -->"
+)
+CODERABBIT_NOISE_MARKERS = (
+    "<!-- review_stack_entry_start -->",
+    "<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->",
+    "<!-- This is an auto-generated comment: summarize by coderabbit.ai -->",
+    "<!-- walkthrough_start -->",
+)
 
 
 def review_state(api, ticket):
@@ -98,6 +114,7 @@ def conversation(comments, reviews, inline):
     for item in comments + reviews + answers:
         body = (item.get("body") or "").strip()
         author = item["user"]["login"]
+        is_issue = "state" not in item and "in_reply_to_id" not in item
         if not body or item.get("state") == "DISMISSED":
             continue
         if our_comment(item) and body.startswith(f"@{AUTHOR} Ready for a maintainer's final review"):
@@ -105,7 +122,11 @@ def conversation(comments, reviews, inline):
         if author == "chatgpt-codex-connector[bot]" and body.startswith(
                 ("<!-- codex-pull-request-review-summary", "<!-- codex-review-receipt:")):
             continue
-        if author == "coderabbitai[bot]" and "<!-- review_stack_entry_start -->" in body and "state" not in item:
+        if author == "coderabbitai[bot]" and is_issue and any(marker in body for marker in CODERABBIT_NOISE_MARKERS):
+            continue
+        if author == "github-actions[bot]" and is_issue and "CLA Assistant Lite bot" in body:
+            continue
+        if is_issue and item["user"].get("type") == "Bot" and not our_comment(item) and author not in BOTS:
             continue
         items.append({"author": author, "steward": our_comment(item), "author_type": item["user"].get("type"),
                       "id": item.get("id"), "state": item.get("state"), "thread": item.get("in_reply_to_id"),
@@ -154,7 +175,24 @@ def ready_receipt(head, discussion, inline=()):
     return marker(key + ("-threads-" + ",".join(map(str, closed)) if closed else ""))
 
 
-def codex_review(head, comments):
+def _is_fresh_timestamp(value, *, now=None, ttl=REVIEW_PROGRESS_TTL):
+    if not value:
+        return True
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return True
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    current = now or datetime.now(timezone.utc)
+    return (current - stamp).total_seconds() < ttl
+
+
+def _comment_timestamp(item):
+    return item.get("updated_at") or item.get("created_at")
+
+
+def _codex_state_entries(comments):
     for item in comments:
         if item["user"]["login"] != "chatgpt-codex-connector[bot]":
             continue
@@ -164,21 +202,73 @@ def codex_review(head, comments):
                 review = json.loads(match[1])["code_review"]
             except (KeyError, TypeError, ValueError):
                 continue
-            if review.get("commit_sha") == head:
-                return review
+            yield item, review
+
+
+def codex_review(head, comments):
+    for _, review in _codex_state_entries(comments):
+        if review.get("commit_sha") == head:
+            return review
     return {}
 
 
 def review_in_progress(head, comments):
-    if codex_review(head, comments).get("status") in {"queued", "pending", "running", "in_progress"}:
-        return True
+    for item, review in _codex_state_entries(comments):
+        if (review.get("commit_sha") == head and review.get("status") in ACTIVE_REVIEW_STATUSES
+                and _is_fresh_timestamp(_comment_timestamp(item))):
+            return True
     for item in comments:
         if item["user"]["login"] == "coderabbitai[bot]":
-            progress = re.search(r"<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->(.*?)"
-                                 r"<!-- end of auto-generated comment: review in progress by coderabbit.ai -->",
-                                 item["body"], re.DOTALL)
-            if progress and head in progress.group(1):
+            progress = re.search(CODERABBIT_PROGRESS_PATTERN, item["body"], re.DOTALL)
+            if (progress and (head in progress.group(1) or head[:7] in progress.group(1))
+                    and _is_fresh_timestamp(_comment_timestamp(item))):
                 return True
+    return False
+
+
+def external_review_in_progress(api, head, comments):
+    if review_in_progress(head, comments):
+        return True
+    for item, review in _codex_state_entries(comments):
+        if review.get("status") in ACTIVE_REVIEW_STATUSES and _is_fresh_timestamp(_comment_timestamp(item)):
+            return True
+    for item in comments:
+        if item["user"]["login"] == "coderabbitai[bot]":
+            if (re.search(CODERABBIT_PROGRESS_PATTERN, item["body"], re.DOTALL)
+                    and _is_fresh_timestamp(_comment_timestamp(item))):
+                return True
+    try:
+        checks = api.get(f"commits/{head}/check-runs?per_page=100").get("check_runs", [])
+    except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError):
+        return False
+    for check in checks:
+        slug = (check.get("app") or {}).get("slug")
+        if (slug in EXTERNAL_REVIEW_APPS and check.get("status") != "completed"
+                and _is_fresh_timestamp(check.get("started_at") or check.get("created_at"))):
+            return True
+    return False
+
+
+def has_verified_artifact(name, *, client_cls=GitHub):
+    token = os.environ.get("RECEIPT_READ_TOKEN")
+    sha = os.environ.get("GITHUB_SHA")
+    branch = os.environ.get("CONTROLLER_DEFAULT_BRANCH")
+    if not token or not sha or not branch:
+        return False
+    controller = client_cls(CONTROLLER, token)
+    try:
+        artifacts = controller.get(f"actions/artifacts?name={name}&per_page=100")["artifacts"]
+        for artifact in artifacts:
+            run = artifact.get("workflow_run") or {}
+            if (artifact["expired"] or artifact["name"] != name or run.get("head_sha") != sha
+                    or run.get("head_branch") != branch):
+                continue
+            origin = controller.get(f"actions/runs/{run['id']}")
+            if (origin["event"] == "workflow_dispatch" and origin["conclusion"] == "success"
+                    and origin["path"].split("@")[0] == ".github/workflows/pr-steward.yml"):
+                return True
+    except (subprocess.SubprocessError, OSError, ValueError, KeyError):
+        print("Receipt unavailable; continuing without cached receipt.")
     return False
 
 
