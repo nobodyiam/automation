@@ -104,7 +104,9 @@ jobs:
     if: needs.select.outputs.enabled == 'true' && !inputs.verify_fork_key
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    environment: ${{ needs.select.outputs.environment }}
+    environment:
+      name: ${{ needs.select.outputs.environment }}
+      deployment: false
     permissions:
       contents: read
       actions: read

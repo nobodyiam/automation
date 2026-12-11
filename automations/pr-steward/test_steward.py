@@ -135,6 +135,10 @@ class Projects(unittest.TestCase):
         self.assertIn(binding, worker.split("  verify-fork-key:\n")[1].split("  prepare:\n")[0])
         self.assertIn(binding, worker.split("  publish:\n")[1].split("  publish-contributor:\n")[0])
         self.assertEqual(2, worker.count("FORK_DEPLOY_KEY:"))
+        for filename, expected_count in (("pr-steward.yml", 1), ("pr-steward-handle.yml", 4)):
+            content = (workflows / filename).read_text()
+            self.assertEqual(expected_count, content.count("\n    environment:\n"))
+            self.assertEqual(expected_count, content.count("\n      deployment: false\n"))
 
     def test_fork_key_verification_is_separate_from_event_processing(self):
         args = {"verify_fork_key": "true", "source_repository": BASE}
