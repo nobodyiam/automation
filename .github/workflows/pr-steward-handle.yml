@@ -89,7 +89,7 @@ jobs:
       deployment: false
     permissions:
       contents: read
-      actions: read
+      actions: write
     outputs:
       active: ${{ steps.prepare.outputs.active }}
       model: ${{ steps.prepare.outputs.model }}
@@ -114,6 +114,7 @@ jobs:
       - id: prepare
         env:
           RECEIPT_READ_TOKEN: ${{ github.token }}
+          CONTROLLER_ACTIONS_TOKEN: ${{ github.token }}
           GH_TOKEN: ${{ steps.upstream.outputs.token }}
           PR_STEWARD_BOT_LOGIN: ${{ format('{0}[bot]', steps.upstream.outputs.app-slug) }}
         run: |
@@ -122,6 +123,14 @@ jobs:
           else
             python3 automations/pr-steward/steward.py prepare
           fi
+      - if: steps.prepare.outputs.defer_receipt != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.prepare.outputs.defer_receipt }}
+          path: ${{ runner.temp }}/steward/defer.json
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
       - if: steps.prepare.outputs.active == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -301,6 +310,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.upstream.outputs.token }}
           PR_STEWARD_BOT_LOGIN: ${{ format('{0}[bot]', steps.upstream.outputs.app-slug) }}
+          RECEIPT_READ_TOKEN: ${{ github.token }}
           CONTROLLER_ACTIONS_TOKEN: ${{ github.token }}
         run: python3 automations/pr-steward/steward.py publish-contributor
       - if: steps.publish.outputs.eval_receipt != ''
@@ -314,6 +324,13 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ steps.publish.outputs.clean_receipt }}
+          path: ${{ runner.temp }}/steward/ticket.json
+          retention-days: 7
+          overwrite: true
+      - if: steps.publish.outputs.reported_receipt != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.publish.outputs.reported_receipt }}
           path: ${{ runner.temp }}/steward/ticket.json
           retention-days: 7
           overwrite: true

@@ -135,10 +135,13 @@ class Projects(unittest.TestCase):
         self.assertIn(binding, worker.split("  verify-fork-key:\n")[1].split("  prepare:\n")[0])
         self.assertIn(binding, worker.split("  publish:\n")[1].split("  publish-contributor:\n")[0])
         self.assertEqual(2, worker.count("FORK_DEPLOY_KEY:"))
-        for filename, expected_count in (("pr-steward.yml", 1), ("pr-steward-handle.yml", 4)):
+        for filename, expected_count in (("pr-steward.yml", 1), ("pr-steward-handle.yml", 4),
+                                         ("pr-steward-recheck.yml", 0)):
             content = (workflows / filename).read_text()
             self.assertEqual(expected_count, content.count("\n    environment:\n"))
             self.assertEqual(expected_count, content.count("\n      deployment: false\n"))
+        recheck = (workflows / "pr-steward-recheck.yml").read_text()
+        self.assertIn("github.ref == format('refs/heads/{0}', github.event.repository.default_branch)", recheck)
 
     def test_fork_key_verification_is_separate_from_event_processing(self):
         args = {"verify_fork_key": "true", "source_repository": BASE}
@@ -1021,6 +1024,216 @@ class ContributorReview(unittest.TestCase):
                 self.assertEqual("publish", contributor.prepare(self.api, 7, HEAD, self.folder))
                 self.assertTrue(contributor.publish(self.api, 7, HEAD, self.folder))
                 self.assertTrue(self.api.writes[0][1]["body"].startswith("Ready for a maintainer's final review."))
+
+    def test_clean_receipt_revalidates_linked_issues_before_publishing(self):
+        self.checks.return_value = False
+        issues = [{"url": "https://github.com/apolloconfig/apollo/issues/1", "title": "Spec",
+                   "body": "Initial scope", "comments": {"nodes": [{"body": "Original note"}]}}]
+        emitted = {}
+        with patch.object(contributor, "linked_issues", side_effect=lambda *_: json.loads(json.dumps(issues))), \
+             patch.dict(os.environ, {"GITHUB_SHA": HEAD, "CONTROLLER_DEFAULT_BRANCH": "main",
+                                     "RECEIPT_READ_TOKEN": "read"}), \
+             patch.object(contributor, "GitHub") as client_cls:
+            artifacts = {}
+            origin = {"event": "workflow_dispatch", "conclusion": "success",
+                      "path": ".github/workflows/pr-steward.yml"}
+            def lookup(path):
+                if path == "actions/runs/1":
+                    return origin
+                for key, item in artifacts.items():
+                    if path == f"actions/artifacts?name={key}&per_page=100":
+                        return {"artifacts": [item]}
+                return {"artifacts": []}
+            controller = Mock()
+            controller.get.side_effect = lookup
+            client_cls.return_value = controller
+
+            self.assertEqual("assess", contributor.prepare(self.api, 7, HEAD, self.folder))
+            steward.save(self.folder / "plan.json", {"verdict": "clean", "text": ""})
+            self.assertTrue(contributor.publish(self.api, 7, HEAD, self.folder,
+                                                emit=lambda k, v: emitted.__setitem__(k, v)))
+            for name in (emitted["eval_receipt"], emitted["clean_receipt"]):
+                artifacts[name] = {"name": name, "expired": False,
+                                   "workflow_run": {"head_sha": HEAD, "head_branch": "main", "id": 1}}
+
+            # Changing only a linked issue comment invalidates clean_receipt and reruns assess.
+            issues[0]["comments"]["nodes"].append({"body": "Must also reject empty namespaces."})
+            self.checks.return_value = True
+            self.assertEqual("assess", contributor.prepare(self.api, 7, HEAD, self.folder))
+            self.assertEqual(2, len(steward.read(self.folder / "review.json")["linked_issues"][0]["comments"]["nodes"]))
+
+            # A linked issue edit landing mid-assessment also forces publish() to retry.
+            issues[0]["comments"]["nodes"].append({"body": "And log a warning."})
+            steward.save(self.folder / "plan.json", {"verdict": "clean", "text": ""})
+            self.assertFalse(contributor.publish(self.api, 7, HEAD, self.folder))
+            self.assertEqual([], self.api.writes)
+
+    def test_reported_receipt_skips_unchanged_verdict_and_reassesses_when_evidence_changes(self):
+        self.checks.return_value = True
+        self.api.reviews.append({"id": 27, "state": "COMMENTED", "body": "Rerunning A cancels B.",
+                                 "user": {"type": "User", "login": "reviewer"}})
+        ticket = events.destination(self.api.pr, contributors=True)
+        emitted = {}
+        with patch.dict(os.environ, {"GITHUB_SHA": HEAD, "CONTROLLER_DEFAULT_BRANCH": "main",
+                                     "RECEIPT_READ_TOKEN": "read"}), \
+             patch.object(contributor, "GitHub") as client_cls:
+            artifacts = {}
+            origin = {"event": "workflow_dispatch", "conclusion": "success",
+                      "path": ".github/workflows/pr-steward.yml"}
+            def lookup(path):
+                if path == "actions/runs/1":
+                    return origin
+                for key, item in artifacts.items():
+                    if path == f"actions/artifacts?name={key}&per_page=100":
+                        return {"artifacts": [item]}
+                return {"artifacts": []}
+            controller = Mock()
+            controller.get.side_effect = lookup
+            client_cls.return_value = controller
+
+            self.assertEqual("assess", contributor.prepare(self.api, 7, HEAD, self.folder))
+            steward.save(self.folder / "plan.json", {"verdict": "already_reported", "text": ""})
+            self.assertTrue(contributor.publish(self.api, 7, HEAD, self.folder,
+                                                emit=lambda k, v: emitted.__setitem__(k, v)))
+            for name in (emitted["eval_receipt"], emitted["reported_receipt"]):
+                artifacts[name] = {"name": name, "expired": False,
+                                   "workflow_run": {"head_sha": HEAD, "head_branch": "main", "id": 1}}
+
+            # With green CI, no open inline threads, and unchanged evidence, wake-ups stay silent.
+            self.assertFalse(contributor.needs_review(self.api, ticket, False))
+            self.assertFalse(contributor.prepare(self.api, 7, HEAD, self.folder))
+
+            # Once discussion changes (e.g., reviewer clarifies the concern is resolved), Steward reassesses.
+            self.api.issue_comments.append({"id": 28, "user": {"type": "User", "login": "reviewer"},
+                                            "body": "Confirmed safe on this branch; withdraws the earlier note."})
+            self.assertTrue(contributor.needs_review(self.api, ticket, False))
+            self.assertEqual("assess", contributor.prepare(self.api, 7, HEAD, self.folder))
+
+    def test_only_completion_signals_bypass_normal_contributor_gates(self):
+        self.checks.return_value = False
+        self.api.threads = GitHubFixture().threads
+        self.api.item["issue_url"] = f"https://api.github.com/repos/{BASE}/issues/7"
+
+        def route_webhook(event_kind, *, author, body, state=None, commit_id=None):
+            output_file = self.folder / "output"
+            output_file.unlink(missing_ok=True)
+            self.api.item.update(user={"type": "Bot", "login": author, "id": 17}, body=body)
+            self.api.item.pop("state", None)
+            self.api.item.pop("commit_id", None)
+            if state is not None:
+                self.api.item["state"] = state
+            if commit_id is not None:
+                self.api.item["commit_id"] = commit_id
+            run = {"webhook": {"event": event_kind, "number": 7, "id": 21, "sender": 17,
+                               "sender_node": "U_bot", "delivery": "test"}}
+            steward.route(self.api, run, False)
+            return output_file.read_text() if output_file.exists() else ""
+
+        # Walkthrough issue comments, inline comments, running Codex status, and stale-head reviews stay gated.
+        self.assertEqual("", route_webhook("issue_comment", author="coderabbitai[bot]",
+                                           body="<!-- walkthrough_start -->\n## Walkthrough"))
+        self.assertEqual("", route_webhook("pull_request_review_comment", author="coderabbitai[bot]",
+                                           body="Nit: consider renaming this local variable."))
+        running = {"code_review": {"commit_sha": HEAD, "status": "running"}}
+        self.assertEqual("", route_webhook("issue_comment", author="chatgpt-codex-connector[bot]",
+                                           body="<!-- codex-review-state:v1 " + json.dumps(running) + " -->"))
+        self.assertEqual("", route_webhook("pull_request_review", author="coderabbitai[bot]",
+                                           body="Old finding", state="COMMENTED", commit_id=BASE_SHA))
+
+        # Submitted reviews (including empty-body inline batches) and completed Codex status wake review.
+        self.assertIn("review_head=" + HEAD, route_webhook(
+            "pull_request_review", author="coderabbitai[bot]", body="", state="COMMENTED", commit_id=HEAD))
+        completed = {"code_review": {"commit_sha": HEAD, "status": "completed", "has_unresolved_findings": False}}
+        self.assertIn("review_head=" + HEAD, route_webhook(
+            "issue_comment", author="chatgpt-codex-connector[bot]",
+            body="<!-- codex-review-state:v1 " + json.dumps(completed) + " -->"))
+
+    def test_deferred_review_schedules_bounded_recheck_and_expires_null_check_timestamps(self):
+        self.checks.return_value = False
+        self.api.threads = GitHubFixture().threads
+        # Queued check-run with started_at: None and no created_at.
+        self.api.check_runs.append({"app": {"slug": "coderabbitai"}, "status": "queued", "started_at": None})
+        ci_fail = dict(signal(), workflow_id=42, name="build", path=".github/workflows/build.yml",
+                       event="pull_request", head_repository={"full_name": "guest/apollo"},
+                       head_sha=HEAD, run_attempt=1, conclusion="failure", html_url="url")
+
+        artifacts = {}
+        dispatches = []
+        origin = {"event": "workflow_dispatch", "conclusion": "success",
+                  "path": ".github/workflows/pr-steward.yml"}
+        def lookup(path):
+            if path == "actions/runs/1":
+                return origin
+            for key, item in artifacts.items():
+                if path == f"actions/artifacts?name={key}&per_page=100":
+                    return {"artifacts": [item]}
+            return {"artifacts": []}
+
+        controller = Mock()
+        controller.get.side_effect = lookup
+        controller.post.side_effect = lambda path, data: dispatches.append((path, data))
+
+        env = {"GITHUB_SHA": HEAD, "CONTROLLER_DEFAULT_BRANCH": "main", "RECEIPT_READ_TOKEN": "read",
+               "CONTROLLER_ACTIONS_TOKEN": "write", "GITHUB_REF": "refs/heads/main"}
+        with patch.dict(os.environ, env), \
+             patch.object(contributor, "GitHub", return_value=controller), \
+             patch.object(steward, "GitHub", return_value=controller):
+            # An unrelated failing CI event before any PR review request does not schedule a recheck.
+            steward.route(self.api, ci_fail, False, folder=self.folder)
+            self.assertEqual([], dispatches)
+            self.assertFalse((self.folder / "output").exists())
+
+            # Deferring the PR event schedules exactly one recheck and records defer_receipt.
+            steward.route(self.api, self.run, False, folder=self.folder)
+            self.assertEqual(1, len(dispatches))
+            self.assertEqual("actions/workflows/pr-steward-recheck.yml/dispatches", dispatches[0][0])
+            self.assertEqual({"source_repository": BASE, "number": "7", "sha": HEAD,
+                              "delay_seconds": str(review.RECHECK_DELAY_SECONDS)}, dispatches[0][1]["inputs"])
+            ticket = events.destination(self.api.pr, contributors=True)
+            defer_key = contributor.defer_receipt_key(ticket)
+            self.assertIn(f"defer_receipt={defer_key}", (self.folder / "output").read_text())
+
+            # While defer_receipt is fresh (<20m), repeat route/prepare calls defer without rescheduling.
+            artifacts[defer_key] = {"name": defer_key, "expired": False, "created_at": "2099-01-01T00:00:00Z",
+                                    "workflow_run": {"head_sha": HEAD, "head_branch": "main", "id": 1}}
+            (self.folder / "output").unlink()
+            steward.route(self.api, self.run, False, folder=self.folder)
+            self.assertFalse(contributor.prepare(self.api, 7, HEAD, self.folder,
+                                                 on_defer=lambda d: steward.schedule_recheck(d, self.folder)))
+            self.assertEqual(1, len(dispatches))
+            self.assertFalse((self.folder / "output").exists())
+
+            # Prepare also schedules a recheck if external review first appears between route and prepare.
+            artifacts.clear()
+            self.assertFalse(contributor.prepare(self.api, 7, HEAD, self.folder,
+                                                 on_defer=lambda d: steward.schedule_recheck(d, self.folder)))
+            self.assertEqual(2, len(dispatches))
+
+            # Once defer_receipt expires (>=20m), even a null-timestamp queued check and an ordinary failing CI
+            # event start the deferred assessment.
+            artifacts[defer_key] = {"name": defer_key, "expired": False, "created_at": "2020-01-01T00:00:00Z",
+                                    "workflow_run": {"head_sha": HEAD, "head_branch": "main", "id": 1}}
+            (self.folder / "output").unlink()
+            steward.route(self.api, ci_fail, False, folder=self.folder)
+            self.assertIn("review_head=" + HEAD, (self.folder / "output").read_text())
+            self.assertEqual("assess", contributor.prepare(self.api, 7, HEAD, self.folder))
+
+            # The scheduled recheck replays pull_request for HEAD and is discarded if the PR head moved.
+            slept = []
+            dispatches.clear()
+            with patch.dict(os.environ, {"RECHECK_PR": "7", "RECHECK_HEAD": HEAD, "RECHECK_DELAY_SECONDS": "5"}):
+                steward.run_recheck(sleep_fn=slept.append)
+            self.assertEqual([5], slept)
+            self.assertEqual("actions/workflows/pr-steward.yml/dispatches", dispatches[0][0])
+            replayed = {"webhook": project.parse_webhook(dispatches[0][1]["inputs"]["webhook_event"])}
+            (self.folder / "output").unlink()
+            steward.route(self.api, replayed, False, folder=self.folder)
+            self.assertIn("review_head=" + HEAD, (self.folder / "output").read_text())
+
+            (self.folder / "output").unlink()
+            with patch.dict(self.api.pr["head"], {"sha": "b" * 40}):
+                steward.route(self.api, replayed, False, folder=self.folder)
+            self.assertFalse((self.folder / "output").exists())
 
 
 class ForkPush(unittest.TestCase):

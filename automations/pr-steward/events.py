@@ -99,6 +99,8 @@ def review_event(api, run, pr, object_id):
     event = {"kind": kind, "id": f"{kind}-{object_id}-{fingerprint}", "body": body,
              "url": item["html_url"], "author": user["login"], "author_type": user["type"],
              "association": item.get("author_association"), "verified_editor": editor}
+    if kind == "pull_request_review" and item.get("commit_id"):
+        event["commit_id"] = item["commit_id"]
     if kind == "pull_request_review_comment":
         event.update(path=item["path"], line=item.get("line"), hunk=item.get("diff_hunk", ""),
                      root=item.get("in_reply_to_id") or object_id)
