@@ -51,7 +51,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     concurrency:
-      group: steward-recheck-${{ inputs.source_repository }}-pr-${{ inputs.number }}
+      group: steward-recheck-${{ inputs.source_repository }}-pr-${{ inputs.number }}-${{ inputs.sha }}
       cancel-in-progress: true
     permissions:
       contents: read

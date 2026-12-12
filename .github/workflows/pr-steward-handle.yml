@@ -334,6 +334,14 @@ jobs:
           path: ${{ runner.temp }}/steward/ticket.json
           retention-days: 7
           overwrite: true
+      - if: steps.publish.outputs.defer_receipt != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.publish.outputs.defer_receipt }}
+          path: ${{ runner.temp }}/steward/defer.json
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
       - if: >-
           !cancelled() && steps.upstream.outcome == 'success' &&
           (failure() || needs.prepare.result == 'failure' || needs.assess.result == 'failure')

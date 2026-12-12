@@ -18,8 +18,18 @@ def receipt(ticket):
 
 
 def defer_receipt_key(ticket):
-    state = [os.environ.get("GITHUB_SHA"), BASE, ticket["number"], ticket["head"], ticket["base_ref"]]
+    state = [os.environ.get("GITHUB_SHA"), BASE, ticket["number"], ticket["head"]]
     return "steward-contributor-defer-" + hashlib.sha256(json.dumps(state).encode()).hexdigest()
+
+
+def rearm_receipt_key(ticket):
+    state = [os.environ.get("GITHUB_SHA"), BASE, ticket["number"], ticket["head"]]
+    return "steward-contributor-rearm-" + hashlib.sha256(json.dumps(state).encode()).hexdigest()
+
+
+def _notify_defer(on_defer, ticket, first_seen):
+    if on_defer is not None:
+        on_defer(ticket, first_seen)
 
 
 def eval_receipt_key(ticket):
@@ -70,8 +80,7 @@ def needs_review(api, ticket, new_diff, *, review_completed=False, on_defer=None
     if (new_diff or review_completed or first_seen is not None) and not evaluated:
         if external_review_in_progress(api, ticket["head"], comments, first_seen=first_seen):
             print(f"PR #{number} has an external review in progress; deferring contributor review.")
-            if on_defer and first_seen is None:
-                on_defer(ticket)
+            _notify_defer(on_defer, ticket, first_seen)
             return False
         return True
     state, threads = review_state(api, ticket)
@@ -79,8 +88,7 @@ def needs_review(api, ticket, new_diff, *, review_completed=False, on_defer=None
         return False
     if external_review_in_progress(api, ticket["head"], comments, first_seen=first_seen):
         print(f"PR #{number} has an external review in progress; deferring contributor announcement.")
-        if on_defer and first_seen is None:
-            on_defer(ticket)
+        _notify_defer(on_defer, ticket, first_seen)
         return False
     if evaluated:
         pr = api.get(f"pulls/{number}")
@@ -150,8 +158,7 @@ def prepare(api, number, head, folder, *, on_defer=None):
     first_seen = defer_started_at(ticket)
     if external_review_in_progress(api, head, comments, first_seen=first_seen):
         print(f"PR #{number} has an external review in progress; deferring contributor assessment.")
-        if on_defer and first_seen is None:
-            on_defer(ticket)
+        _notify_defer(on_defer, ticket, first_seen)
         return False
     issues = linked_issues(api, number)
     ticket["discussion"] = discussion_digest(threads, [pr["title"], pr["body"], *discussion])
@@ -180,7 +187,7 @@ def prepare(api, number, head, folder, *, on_defer=None):
     return "assess"
 
 
-def publish(api, number, head, folder, *, emit=None):
+def publish(api, number, head, folder, *, emit=None, on_defer=None):
     """Return False when a concurrent update requires a fresh assessment."""
     expected = json.loads((folder / "ticket.json").read_text())
     plan = json.loads((folder / "plan.json").read_text())
@@ -212,12 +219,17 @@ def publish(api, number, head, folder, *, emit=None):
         return True
     elif verdict == "clean" and plan["text"] == "":
         first_seen = defer_started_at(ticket)
-        if not can_announce(api, ticket, state, threads, comments, first_seen=first_seen):
+        in_progress = external_review_in_progress(api, ticket["head"], comments, first_seen=first_seen)
+        checks_ready = not threads and ready_checks(api, ticket, state)
+        if in_progress or not checks_ready:
             print("No findings. Waiting for the PR's review threads and required checks.")
             if emit:
                 emit("eval_receipt", eval_receipt_key(expected))
                 if not threads:
                     emit("clean_receipt", clean_receipt_key(expected))
+            if in_progress and checks_ready:
+                print(f"PR #{number} has an external review in progress at publication; scheduling recheck.")
+                _notify_defer(on_defer, ticket, first_seen)
             return True
         body = "Ready for a maintainer's final review."
     else:

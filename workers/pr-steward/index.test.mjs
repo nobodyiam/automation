@@ -125,6 +125,45 @@ test("delays contributor pull_request events to let external reviewers register 
   assert.equal(delayFor("pull_request", { pull_request: guest }, { ...env, CONTRIBUTOR_REVIEW_DELAY_SECONDS: "5000" }), 900);
 });
 
+test("marks issue_comment as review_completed only when Codex code_review transitions to completed", () => {
+  const codex = { login: "chatgpt-codex-connector[bot]", id: 17, node_id: "BOT_codex" };
+  const issue = { number: 7, user: { login: "guest" }, pull_request: {} };
+  const summary = (codeSha, codeStatus, securityStatus = "running") =>
+    "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 " +
+    JSON.stringify({
+      code_review: { commit_sha: codeSha, status: codeStatus },
+      security_review: { commit_sha: codeSha, status: securityStatus },
+    }) + " -->";
+  const build = (action, body, previousBody, actor = codex) => pointerFor("issue_comment", delivery, {
+    ...base, action, issue, sender: actor,
+    comment: { id: 60, body, user: actor },
+    ...(previousBody === undefined ? {} : { changes: { body: { from: previousBody } } }),
+  }, env);
+
+  // Initial running comment and security-only completion edit stay on the normal path.
+  assert.equal(build("created", summary(sha, "running")).review_completed, undefined);
+  assert.equal(build(
+    "edited",
+    summary(sha, "completed", "completed"),
+    summary(sha, "completed", "running"),
+  ).review_completed, undefined);
+  assert.equal(build("edited", summary(sha, "completed")).review_completed, undefined);
+  assert.equal(build("edited", summary(sha, "completed"), summary(sha, "running"), sender).review_completed, undefined);
+
+  // Real code_review transitions to completed (same SHA from running, new SHA, or created completed) set the flag.
+  assert.equal(build(
+    "edited",
+    summary(sha, "completed", "running"),
+    summary(sha, "running", "running"),
+  ).review_completed, true);
+  assert.equal(build(
+    "edited",
+    summary(sha, "completed", "completed"),
+    summary("b".repeat(40), "completed", "completed"),
+  ).review_completed, true);
+  assert.equal(build("created", summary(sha, "completed", "completed")).review_completed, true);
+});
+
 test("keeps both projects distinct through queue delivery and rejects mismatched names and forks", async () => {
   const queued = [];
   const bindings = { ...env, EVENTS: { send: async value => queued.push(value) } };

@@ -169,6 +169,8 @@ def identify_webhook(api, event, contributors):
         return pr, ticket, {"kind": "status", "id": f"ready-for-review-{ticket['head']}"}
     actor = {"id": event["sender"], "node_id": event["sender_node"]}
     feedback = review_event(api, {"event": kind, "actor": actor}, pr, object_id)
+    if feedback and kind == "issue_comment" and event.get("review_completed") is True:
+        feedback["review_completed"] = True
     return (pr, ticket, feedback) if feedback else None
 
 

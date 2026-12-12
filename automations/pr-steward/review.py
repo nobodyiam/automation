@@ -121,7 +121,8 @@ def conversation(comments, reviews, inline):
         if our_comment(item) and body.startswith(f"@{AUTHOR} Ready for a maintainer's final review"):
             continue
         if author == "chatgpt-codex-connector[bot]" and body.startswith(
-                ("<!-- codex-pull-request-review-summary", "<!-- codex-review-receipt:")):
+                ("<!-- codex-pull-request-review-summary", "<!-- codex-review-state:v1 ",
+                 "<!-- codex-review-receipt:")):
             continue
         if author == "coderabbitai[bot]" and is_issue and any(marker in body for marker in CODERABBIT_NOISE_MARKERS):
             continue
@@ -176,17 +177,29 @@ def ready_receipt(head, discussion, inline=()):
     return marker(key + ("-threads-" + ",".join(map(str, closed)) if closed else ""))
 
 
-def _is_fresh_timestamp(value, *, now=None, ttl=REVIEW_PROGRESS_TTL):
+def _parse_timestamp(value):
     if not value:
-        return True
+        return None
     try:
         stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
-        return True
+        return None
     if stamp.tzinfo is None:
         stamp = stamp.replace(tzinfo=timezone.utc)
+    return stamp
+
+
+def defer_remaining_seconds(first_seen, *, now=None, ttl=REVIEW_PROGRESS_TTL):
+    stamp = _parse_timestamp(first_seen)
+    if stamp is None:
+        return None
     current = now or datetime.now(timezone.utc)
-    return (current - stamp).total_seconds() < ttl
+    return max(0.0, ttl - (current - stamp).total_seconds())
+
+
+def _is_fresh_timestamp(value, *, now=None, ttl=REVIEW_PROGRESS_TTL):
+    remaining = defer_remaining_seconds(value, now=now, ttl=ttl)
+    return True if remaining is None else remaining > 0
 
 
 def _comment_timestamp(item):
@@ -237,6 +250,8 @@ def external_review_completed(event, head):
     if event_id.startswith("pull_request_review-"):
         return event.get("commit_id") in {None, head}
     if event_id.startswith("issue_comment-") and author == "chatgpt-codex-connector[bot]":
+        if not event.get("review_completed"):
+            return False
         comment = {"user": {"login": author}, "body": event.get("body") or ""}
         return codex_review(head, [comment]).get("status") == "completed"
     return False
