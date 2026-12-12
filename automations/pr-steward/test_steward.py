@@ -973,6 +973,46 @@ class ContributorReview(unittest.TestCase):
                 self.publish(verdict, "", [finding])
         self.assertEqual([], self.api.writes)
 
+    def test_files_timeout_preserves_all_findings_and_still_checks_for_new_reviews(self):
+        self.prepare()
+        original_list = self.api.list
+        findings = [
+            {"path": "docs/guide.md", "line": 12, "side": "RIGHT", "text": "Check the default."},
+            {"path": "docs/new.md", "line": 90, "side": "LEFT", "text": "Keep the old alias."},
+        ]
+
+        def list_files(path):
+            if path == "pulls/7/files?per_page=100":
+                raise subprocess.TimeoutExpired(["gh", "api"], 90)
+            return original_list(path)
+
+        with patch.object(self.api, "list", side_effect=list_files):
+            self.assertTrue(self.publish("findings", "Summary.", findings))
+            self.api.reviews.append({"id": 27, "state": "COMMENTED", "body": "Check the default.",
+                                     "user": {"type": "User", "login": AUTHOR}})
+            self.assertFalse(self.publish("findings", "Summary.", findings))
+        (endpoint, payload), = self.api.writes
+        self.assertEqual(("pulls/7/reviews", "COMMENT", HEAD), (endpoint, payload["event"], payload["commit_id"]))
+        self.assertNotIn("comments", payload)
+        self.assertIn("Summary.", payload["body"])
+        self.assertIn(contributor.receipt(steward.read(self.folder / "ticket.json")), payload["body"])
+        for finding in findings:
+            self.assertEqual(1, payload["body"].count(finding["text"]))
+
+    def test_timeout_reading_review_receipts_still_stops_publication(self):
+        self.prepare()
+        original_list = self.api.list
+
+        def list_reviews(path):
+            if path == "pulls/7/reviews?per_page=100":
+                raise subprocess.TimeoutExpired(["gh", "api"], 90)
+            return original_list(path)
+
+        with patch.object(self.api, "list", side_effect=list_reviews), self.assertRaises(subprocess.TimeoutExpired):
+            self.publish("findings", "Summary.", [
+                {"path": "docs/guide.md", "line": 12, "side": "RIGHT", "text": "Check the default."}])
+        self.assertEqual([], self.api.writes)
+
     def test_rechecks_discussion_after_reading_review_locations(self):
         self.prepare()
         original_list = self.api.list
@@ -1017,7 +1057,8 @@ class ContributorReview(unittest.TestCase):
         self.assertEqual([], self.api.writes)
 
     def test_prior_inline_finding_remains_review_evidence_once_after_resolution(self):
-        self.api.item.update(user={"type": "Bot", "login": WRITER}, original_line=3, body="Retain the old alias.")
+        self.api.item.update(user={"type": "Bot", "login": WRITER}, original_line=3, line=12, side="RIGHT",
+                             diff_hunk="x" * 5000 + "\n+alias", body="Retain the old alias.")
         self.api.threads = GitHubFixture().threads
         root = self.api.threads[0]["first"]["nodes"][0]
         root.update(author={"login": WRITER}, body=self.api.item["body"])
@@ -1025,6 +1066,15 @@ class ContributorReview(unittest.TestCase):
         evidence = steward.read(self.folder / "review.json")
         self.assertEqual("Retain the old alias.", evidence["unresolved_threads"][0]["body"])
         self.assertEqual([], evidence["conversation_and_reviews"])
+        thread, = evidence["unresolved_threads"]
+        self.assertEqual((12, 3, "RIGHT"), (thread["line"], thread["original_line"], thread["side"]))
+        self.assertTrue(thread["diff_hunk"].endswith("+alias"))
+        self.assertLessEqual(len(thread["diff_hunk"]), 1500)
+        previous = steward.read(self.folder / "ticket.json")["discussion"]
+        self.api.item["line"] = 90
+        self.assertFalse(self.publish("findings", "Stale plan."))
+        self.prepare()
+        self.assertNotEqual(previous, steward.read(self.folder / "ticket.json")["discussion"])
 
         self.api.threads[0]["isResolved"] = True
         self.prepare()

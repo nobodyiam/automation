@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 
 from events import AUTHOR, BASE, PROJECT_DIR, destination, our_comment
 from github_io import GitHub
@@ -72,11 +73,19 @@ def can_announce(api, ticket, state, threads, comments, *, first_seen=None):
 
 
 def review_history(comments, reviews, inline, threads):
-    """Keep earlier Steward findings available for deduplication after resolution."""
+    """Enrich open threads in place and keep resolved Steward findings for deduplication."""
     discussion = conversation(comments, reviews, inline)
-    open_ids = {thread["id"] for thread in threads}
+    open_threads = {thread["id"]: thread for thread in threads}
     for item in inline:
-        if our_comment(item) and not item.get("in_reply_to_id") and item["id"] not in open_ids:
+        if not our_comment(item) or item.get("in_reply_to_id"):
+            continue
+        if item["id"] in open_threads:
+            # The hunk ends at the original review location.
+            open_threads[item["id"]].update(
+                line=item.get("line"), original_line=item.get("original_line"), side=item.get("side"),
+                diff_hunk=(item.get("diff_hunk") or "")[-1500:],
+            )
+        else:
             discussion.append({
                 "steward": True, "id": item["id"], "resolved": True, "path": item["path"],
                 "original_line": item.get("original_line"), "side": item.get("side"),
@@ -280,7 +289,12 @@ def publish(api, number, head, folder, *, emit=None, on_defer=None):
     if verdict != "findings" and plan.get("findings"):
         raise ValueError("Unexpected findings for contributor verdict")
     # Read the potentially paginated diff before rechecking receipts and discussion.
-    files = api.list(f"pulls/{number}/files?per_page=100") if plan.get("findings") else []
+    files = []
+    if plan.get("findings"):
+        try:
+            files = api.list(f"pulls/{number}/files?per_page=100")
+        except subprocess.TimeoutExpired:
+            print(f"PR #{number} file listing timed out. Keeping findings in the review summary.")
     snapshot = context(api, ticket)
     if not snapshot:
         return True
