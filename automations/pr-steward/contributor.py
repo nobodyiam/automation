@@ -3,13 +3,15 @@
 import hashlib
 import json
 import os
+import re
 
-from events import AUTHOR, BASE, PROJECT_DIR, destination
+from events import AUTHOR, BASE, PROJECT_DIR, destination, our_comment
 from github_io import GitHub
 from project import write_prompt
 from review import (
-    conversation, discussion_digest, external_review_in_progress, has_verified_artifact, marker,
-    ready_checks, review_state, safe_text, verified_artifact_created_at, was_sent,
+    MAX_RESPONSE_LENGTH, conversation, discussion_digest, external_review_in_progress,
+    has_verified_artifact, marker, ready_checks, review_state, safe_text, verified_artifact_created_at,
+    was_sent,
 )
 
 
@@ -69,6 +71,20 @@ def can_announce(api, ticket, state, threads, comments, *, first_seen=None):
             and ready_checks(api, ticket, state))
 
 
+def review_history(comments, reviews, inline, threads):
+    """Keep earlier Steward findings available for deduplication after resolution."""
+    discussion = conversation(comments, reviews, inline)
+    open_ids = {thread["id"] for thread in threads}
+    for item in inline:
+        if our_comment(item) and not item.get("in_reply_to_id") and item["id"] not in open_ids:
+            discussion.append({
+                "steward": True, "id": item["id"], "resolved": True, "path": item["path"],
+                "original_line": item.get("original_line"), "side": item.get("side"),
+                "body": item["body"][:MAX_RESPONSE_LENGTH],
+            })
+    return discussion
+
+
 def needs_review(api, ticket, new_diff, *, review_completed=False, on_defer=None):
     number = ticket["number"]
     reviews = api.list(f"pulls/{number}/reviews?per_page=100")
@@ -93,7 +109,7 @@ def needs_review(api, ticket, new_diff, *, review_completed=False, on_defer=None
     if evaluated:
         pr = api.get(f"pulls/{number}")
         inline = api.list(f"pulls/{number}/comments?per_page=100")
-        discussion = conversation(comments, reviews, inline)
+        discussion = review_history(comments, reviews, inline, threads)
         candidate = {
             **ticket,
             "discussion": discussion_digest(threads, [pr["title"], pr["body"], *discussion]),
@@ -123,7 +139,7 @@ def context(api, ticket):
         return None
     comments = api.list(f"issues/{number}/comments?per_page=100")
     inline = api.list(f"pulls/{number}/comments?per_page=100")
-    discussion = conversation(comments, reviews, inline)
+    discussion = review_history(comments, reviews, inline, threads)
     return state, threads, comments, discussion
 
 
@@ -171,7 +187,8 @@ def prepare(api, number, head, folder, *, on_defer=None):
             print(f"PR #{number} was already assessed at {head[:10]}; waiting for review threads and checks.")
             return False
         if not threads and has_receipt(clean_receipt_key(ticket)):
-            for name, data in (("ticket", ticket), ("plan", {"verdict": "clean", "text": ""})):
+            plan = {"verdict": "clean", "text": "", "findings": []}
+            for name, data in (("ticket", ticket), ("plan", plan)):
                 (folder / f"{name}.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
             print(f"Reusing verified clean assessment for PR #{number} at {head[:10]}.")
             return "publish"
@@ -187,6 +204,61 @@ def prepare(api, number, head, folder, *, on_defer=None):
     return "assess"
 
 
+def diff_lines(patch):
+    """Yield GitHub review coordinates for lines actually present in a file patch."""
+    old = new = None
+    for row in patch.split("\n"):
+        if row.startswith("@@"):
+            header = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@", row)
+            if not header:
+                return
+            old, new = map(int, header.groups())
+        elif old is None or row.startswith("\\"):
+            continue
+        elif row.startswith("-"):
+            yield "LEFT", old
+            old += 1
+        elif row.startswith(("+", " ")):
+            yield "RIGHT", new
+            new += 1
+            if row.startswith(" "):
+                old += 1
+
+
+def review_content(plan, files):
+    """Keep general findings and unverifiable locations in the review body."""
+    findings = plan.get("findings", [])
+    if not findings:
+        return safe_text(plan), []
+
+    summary = safe_text(plan) if plan["text"].strip() else ""
+    texts = [safe_text(finding) for finding in findings]
+    remaining = MAX_RESPONSE_LENGTH - len(summary) - sum(map(len, texts))
+    if remaining < 0:
+        raise ValueError("Contributor review exceeds the combined text limit")
+
+    paths = {finding["path"] for finding in findings}
+    locations = {
+        file["filename"]: set(diff_lines(file.get("patch") or ""))
+        for file in files if file["filename"] in paths
+    }
+    comments = []
+    for finding, text in zip(findings, texts):
+        path, line, side = finding["path"], finding["line"], finding["side"]
+        valid_line = type(line) is int and line > 0
+        if valid_line and (side, line) in locations.get(path, ()):
+            comments.append({"path": path, "line": line, "side": side, "body": text})
+            continue
+        # A filename can contain Markdown, mentions or even newlines.
+        if valid_line and re.fullmatch(r"[\w./ -]+", path):
+            label = f"`{path}:{line}` " + ("(LEFT) " if side == "LEFT" else "")
+            if len(label) <= remaining:
+                text = label + text
+                remaining -= len(label)
+        summary += "\n\n" + text
+    return summary.strip(), comments
+
+
 def publish(api, number, head, folder, *, emit=None, on_defer=None):
     """Return False when a concurrent update requires a fresh assessment."""
     expected = json.loads((folder / "ticket.json").read_text())
@@ -198,6 +270,11 @@ def publish(api, number, head, folder, *, emit=None, on_defer=None):
     if any(expected[k] != v for k, v in ticket.items()):
         print("PR metadata changed during contributor assessment; retrying.")
         return False
+    verdict = plan["verdict"]
+    if verdict != "findings" and plan.get("findings"):
+        raise ValueError("Unexpected findings for contributor verdict")
+    # Read the potentially paginated diff before rechecking receipts and discussion.
+    files = api.list(f"pulls/{number}/files?per_page=100") if plan.get("findings") else []
     snapshot = context(api, ticket)
     if not snapshot:
         return True
@@ -208,9 +285,9 @@ def publish(api, number, head, folder, *, emit=None, on_defer=None):
     if "issues" in expected and issues_digest(linked_issues(api, number)) != expected["issues"]:
         print("Linked issues changed during contributor assessment; retrying.")
         return False
-    verdict = plan["verdict"]
+    inline = []
     if verdict == "findings":
-        body = safe_text(plan)
+        body, inline = review_content(plan, files)
     elif verdict == "already_reported" and plan["text"] == "":
         print("Outstanding findings are already in the PR discussion.")
         if emit:
@@ -238,6 +315,9 @@ def publish(api, number, head, folder, *, emit=None, on_defer=None):
     if not fresh or fresh[1] != ticket or any(fresh[0][k] != pr[k] for k in ("title", "body")):
         print("PR changed right before contributor publication; retrying.")
         return False
-    body += f"\n\n_AI review by PR Steward at `{head[:10]}`._\n\n{receipt(ticket)}"
-    api.post(f"pulls/{number}/reviews", {"event": "COMMENT", "commit_id": head, "body": body})
+    footer = f"_AI review by PR Steward at `{head[:10]}`._\n\n{receipt(ticket)}"
+    payload = {"event": "COMMENT", "commit_id": head, "body": f"{body}\n\n{footer}" if body else footer}
+    if inline:
+        payload["comments"] = inline
+    api.post(f"pulls/{number}/reviews", payload)
     return True

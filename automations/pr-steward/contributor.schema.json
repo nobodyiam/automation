@@ -3,7 +3,21 @@
   "additionalProperties": false,
   "properties": {
     "verdict": {"type": "string", "enum": ["findings", "already_reported", "clean", "incomplete"]},
-    "text": {"type": "string"}
+    "text": {"type": "string"},
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "path": {"type": "string"},
+          "line": {"type": "integer"},
+          "side": {"type": "string", "enum": ["RIGHT", "LEFT"]},
+          "text": {"type": "string"}
+        },
+        "required": ["path", "line", "side", "text"]
+      }
+    }
   },
-  "required": ["verdict", "text"]
+  "required": ["verdict", "text", "findings"]
 }
