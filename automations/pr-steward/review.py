@@ -40,6 +40,7 @@ THREADS = """query($owner:String!,$repo:String!,$n:Int!,$after:String) {
   } }
 }"""
 QUEUE_CHECKS = set(POLICY["required_checks"])
+MAX_RESPONSE_LENGTH = 1800
 EXTERNAL_REVIEW_BOTS = {"chatgpt-codex-connector[bot]", "coderabbitai[bot]"}
 EXTERNAL_REVIEW_APPS = {"coderabbitai", "chatgpt-codex-connector"}
 ACTIVE_REVIEW_STATUSES = {"queued", "pending", "running", "in_progress"}
@@ -112,7 +113,7 @@ def ready_checks(api, ticket, state):
 def conversation(comments, reviews, inline):
     items = []
     # REST also retains answers to older threads after their resolution.
-    answers = [c for c in inline if c.get("in_reply_to_id") and c["user"].get("type") == "User"]
+    answers = [c for c in inline if c.get("in_reply_to_id") and (c.get("user") or {}).get("type") == "User"]
     for item in comments + reviews + answers:
         body = (item.get("body") or "").strip()
         author = item["user"]["login"]
@@ -348,7 +349,7 @@ def ci_evidence(api, event):
 
 def safe_text(plan):
     text = plan["text"].strip()
-    if (len(text) > 1800 or not text or "<!--" in text
+    if (len(text) > MAX_RESPONSE_LENGTH or not text or "<!--" in text
             or re.search(r"[\x00-\x08\x0b-\x1f\x7f]|!\[|<[^>]+>|^\s*/\w", text, re.MULTILINE)):
         raise ValueError("Expected a short, plain-language response")
     return text.replace("@", "@\u200b")

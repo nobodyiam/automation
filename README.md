@@ -7,7 +7,10 @@ Personal GitHub development workflows and their project configurations.
 PR Steward receives review and CI events from registered repositories. It checks the upstream PR, assesses the feedback, and publishes a verified fix to the original feature branch in the contributor's fork. It can also answer a question in its thread, stay silent on obsolete feedback, or ask for a maintainer's decision or final review.
 
 For Apollo server and Java SDK PRs opened by other authors, Steward independently reviews the current diff.
-It publishes actionable findings as a commit-bound GitHub comment review. A clean
+Steward submits one advisory GitHub review per assessed head with actionable findings.
+It posts line-specific findings as individual threads on the PR diff, including
+deletions and visible context. General findings and any locations that cannot be
+verified against GitHub's diff stay in the review summary. A clean
 assessment can announce **Ready for a maintainer's final review** once required checks
 pass, the PR is mergeable and outstanding review threads are resolved. New commits
 receive a fresh assessment. Duplicate deliveries share a per-PR queue and a bot-authored
