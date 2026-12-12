@@ -231,32 +231,38 @@ def review_content(plan, files):
     if not findings:
         return safe_text(plan), []
 
-    summary = safe_text(plan) if plan["text"].strip() else ""
-    texts = [safe_text(finding) for finding in findings]
-    remaining = MAX_RESPONSE_LENGTH - len(summary) - sum(map(len, texts))
-    if remaining < 0:
-        raise ValueError("Contributor review exceeds the combined text limit")
-
     paths = {finding["path"] for finding in findings}
     locations = {
         file["filename"]: set(diff_lines(file.get("patch") or ""))
         for file in files if file["filename"] in paths
     }
     comments = []
-    for finding, text in zip(findings, texts):
+    paragraphs = [("", safe_text(plan))] if plan["text"].strip() else []
+    for finding in findings:
+        text = safe_text(finding)
         path, line, side = finding["path"], finding["line"], finding["side"]
         valid_line = type(line) is int and line > 0
         if valid_line and (side, line) in locations.get(path, ()):
             comments.append({"path": path, "line": line, "side": side, "body": text})
             continue
         # A filename can contain Markdown, mentions or even newlines.
+        label = ""
         if valid_line and re.fullmatch(r"[\w./ -]+", path):
             label = f"`{path}:{line}` " + ("(LEFT) " if side == "LEFT" else "")
-            if len(label) <= remaining:
-                text = label + text
-                remaining -= len(label)
-        summary += "\n\n" + text
-    return summary.strip(), comments
+        paragraphs.append((label, text))
+
+    # Reserve room for every finding and separator before adding optional labels.
+    remaining = MAX_RESPONSE_LENGTH - sum(len(c["body"]) for c in comments)
+    remaining -= len("\n\n".join(text for _, text in paragraphs))
+    if remaining < 0:
+        raise ValueError("Contributor review exceeds the combined text limit")
+    body = []
+    for label, text in paragraphs:
+        if len(label) <= remaining:
+            text = label + text
+            remaining -= len(label)
+        body.append(text)
+    return "\n\n".join(body), comments
 
 
 def publish(api, number, head, folder, *, emit=None, on_defer=None):

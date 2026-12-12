@@ -113,7 +113,7 @@ def ready_checks(api, ticket, state):
 def conversation(comments, reviews, inline):
     items = []
     # REST also retains answers to older threads after their resolution.
-    answers = [c for c in inline if c.get("in_reply_to_id") and c["user"].get("type") == "User"]
+    answers = [c for c in inline if c.get("in_reply_to_id") and (c.get("user") or {}).get("type") == "User"]
     for item in comments + reviews + answers:
         body = (item.get("body") or "").strip()
         author = item["user"]["login"]

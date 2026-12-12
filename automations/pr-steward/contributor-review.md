@@ -36,5 +36,5 @@ findings are fixed or obsolete and the complete review finds no outstanding issu
 return `clean` with empty `text`. Return `incomplete` with a brief reason in
 `text` when missing evidence prevents a review. Never infer clean from an unreadable
 or partially inspected diff. Keep the summary and all finding texts together
-within 1800 characters. Omit mentions, bot commands, raw HTML, images, external
-links, secrets and unverified test claims.
+within 1800 characters, including paragraph breaks. Omit mentions, bot commands,
+raw HTML, images, external links, secrets and unverified test claims.

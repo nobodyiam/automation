@@ -39,7 +39,8 @@ TERMINAL_FAILURE = {"failure", "timed_out", "action_required"}
 
 def our_comment(item):
     login = os.environ.get("PR_STEWARD_BOT_LOGIN")
-    return bool(login and item["user"]["login"] == login and item["user"].get("type") == "Bot")
+    user = item.get("user") or {}
+    return bool(login and user.get("login") == login and user.get("type") == "Bot")
 
 
 def destination(pr, *, contributors=False):

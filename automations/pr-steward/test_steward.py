@@ -951,6 +951,16 @@ class ContributorReview(unittest.TestCase):
         self.assertIn(contributor.receipt(steward.read(self.folder / "ticket.json")), payload["body"])
         self.assertEqual("Check @\u200bname.", payload["comments"][0]["body"])
 
+    def test_fallback_reserves_paragraph_breaks_before_optional_location_labels(self):
+        finding = {"path": "a", "line": 1, "side": "RIGHT", "text": "Check this."}
+        label = "`a:1` "
+        summary = "x" * (review.MAX_RESPONSE_LENGTH - len(finding["text"]) - len(label))
+        plan = {"verdict": "findings", "text": summary, "findings": [finding]}
+        self.assertEqual((summary + "\n\nCheck this.", []), contributor.review_content(plan, []))
+        plan["text"] = "x" * (review.MAX_RESPONSE_LENGTH - len(finding["text"]) - 1)
+        with self.assertRaises(ValueError):
+            contributor.review_content(plan, [])
+
     def test_rejects_unsafe_or_inconsistent_findings_before_any_publication(self):
         self.prepare()
         self.api.files = [{"filename": "file", "patch": "@@ -0,0 +1 @@\n+added"}]
@@ -998,6 +1008,13 @@ class ContributorReview(unittest.TestCase):
         self.assertTrue(self.publish("already_reported"))
         self.assertEqual([], self.api.writes)
         self.checks.assert_not_called()
+
+    def test_inline_comments_without_authors_do_not_count_as_steward_feedback(self):
+        self.api.review_comments.extend([dict(inline(), user=None), dict(inline(), user=None, in_reply_to_id=21)])
+        self.prepare()
+        self.assertEqual([], steward.read(self.folder / "review.json")["conversation_and_reviews"])
+        self.assertTrue(self.publish("already_reported"))
+        self.assertEqual([], self.api.writes)
 
     def test_prior_inline_finding_remains_review_evidence_once_after_resolution(self):
         self.api.item.update(user={"type": "Bot", "login": WRITER}, original_line=3, body="Retain the old alias.")
