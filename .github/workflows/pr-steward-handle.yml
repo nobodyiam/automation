@@ -65,7 +65,9 @@ jobs:
     if: inputs.verify_fork_key
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    environment: ${{ inputs.environment }}
+    environment:
+      name: ${{ inputs.environment }}
+      deployment: false
     permissions:
       contents: read
     steps:
@@ -82,10 +84,12 @@ jobs:
     if: ${{ !inputs.verify_fork_key }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    environment: ${{ inputs.environment }}
+    environment:
+      name: ${{ inputs.environment }}
+      deployment: false
     permissions:
       contents: read
-      actions: read
+      actions: write
     outputs:
       active: ${{ steps.prepare.outputs.active }}
       model: ${{ steps.prepare.outputs.model }}
@@ -110,6 +114,7 @@ jobs:
       - id: prepare
         env:
           RECEIPT_READ_TOKEN: ${{ github.token }}
+          CONTROLLER_ACTIONS_TOKEN: ${{ github.token }}
           GH_TOKEN: ${{ steps.upstream.outputs.token }}
           PR_STEWARD_BOT_LOGIN: ${{ format('{0}[bot]', steps.upstream.outputs.app-slug) }}
         run: |
@@ -118,6 +123,14 @@ jobs:
           else
             python3 automations/pr-steward/steward.py prepare
           fi
+      - if: steps.prepare.outputs.defer_receipt != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.prepare.outputs.defer_receipt }}
+          path: ${{ runner.temp }}/steward/defer.json
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
       - if: steps.prepare.outputs.active == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -174,7 +187,9 @@ jobs:
       (needs.prepare.result == 'failure' || needs.prepare.outputs.active == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    environment: ${{ inputs.environment }}
+    environment:
+      name: ${{ inputs.environment }}
+      deployment: false
     permissions:
       contents: read
       actions: write
@@ -256,7 +271,9 @@ jobs:
       (needs.prepare.result == 'failure' || needs.prepare.outputs.active == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    environment: ${{ inputs.environment }}
+    environment:
+      name: ${{ inputs.environment }}
+      deployment: false
     permissions:
       contents: read
       actions: write
@@ -278,7 +295,7 @@ jobs:
           permission-checks: read
           permission-statuses: read
           permission-actions: read
-      - if: needs.assess.result == 'success'
+      - if: needs.prepare.result == 'success' && needs.assess.result != 'failure'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: steward-input
@@ -288,12 +305,43 @@ jobs:
         with:
           name: steward-assessment
           path: ${{ runner.temp }}/steward
-      - if: needs.assess.result == 'success'
+      - id: publish
+        if: needs.prepare.result == 'success' && needs.assess.result != 'failure'
         env:
           GH_TOKEN: ${{ steps.upstream.outputs.token }}
           PR_STEWARD_BOT_LOGIN: ${{ format('{0}[bot]', steps.upstream.outputs.app-slug) }}
+          RECEIPT_READ_TOKEN: ${{ github.token }}
           CONTROLLER_ACTIONS_TOKEN: ${{ github.token }}
         run: python3 automations/pr-steward/steward.py publish-contributor
+      - if: steps.publish.outputs.eval_receipt != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.publish.outputs.eval_receipt }}
+          path: ${{ runner.temp }}/steward/ticket.json
+          retention-days: 7
+          overwrite: true
+      - if: steps.publish.outputs.clean_receipt != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.publish.outputs.clean_receipt }}
+          path: ${{ runner.temp }}/steward/ticket.json
+          retention-days: 7
+          overwrite: true
+      - if: steps.publish.outputs.reported_receipt != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.publish.outputs.reported_receipt }}
+          path: ${{ runner.temp }}/steward/ticket.json
+          retention-days: 7
+          overwrite: true
+      - if: steps.publish.outputs.defer_receipt != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.publish.outputs.defer_receipt }}
+          path: ${{ runner.temp }}/steward/defer.json
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
       - if: >-
           !cancelled() && steps.upstream.outcome == 'success' &&
           (failure() || needs.prepare.result == 'failure' || needs.assess.result == 'failure')

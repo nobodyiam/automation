@@ -7,6 +7,32 @@ const feedbackActions = {
   issue_comment: ["created", "edited"],
 };
 const relayPaths = new Set([".github/workflows/pr-event-signal.yml", ".github/workflows/pr-event-forward.yml"]);
+const codexBot = "chatgpt-codex-connector[bot]";
+
+function codexCodeReview(body) {
+  if (typeof body !== "string") return null;
+  const match = body.match(/<!-- codex-review-state:v1 (.*?) -->/);
+  if (!match) return null;
+  try {
+    const review = JSON.parse(match[1])?.code_review;
+    return review && typeof review === "object" ? review : null;
+  } catch {
+    return null;
+  }
+}
+
+export function codexReviewCompleted(action, payload) {
+  const item = payload.comment;
+  if (item?.user?.login !== codexBot || payload.sender?.login !== codexBot) return false;
+  const after = codexCodeReview(item.body);
+  if (!after || !sha.test(after.commit_sha ?? "") || after.status !== "completed") return false;
+  if (action === "created") return true;
+  if (action !== "edited") return false;
+  const previousBody = payload.changes?.body?.from;
+  if (typeof previousBody !== "string") return false;
+  const before = codexCodeReview(previousBody);
+  return !before || before.commit_sha !== after.commit_sha || before.status !== "completed";
+}
 
 async function validSignature(secret, signature, body) {
   if (!secret || !/^sha256=[\da-f]{64}$/.test(signature ?? "")) return false;
@@ -36,7 +62,8 @@ export function pointerFor(event, delivery, payload, env) {
     const number = pr?.number ?? issue?.number;
     if (!positive(number) || !positive(item?.id) || !positive(sender?.id) || !sender.node_id) return null;
     if (sender.login === env.BOT_LOGIN && item.user?.login === env.BOT_LOGIN) return null;
-    return { ...common, number, id: item.id, sender: sender.id, sender_node: sender.node_id };
+    const extra = event === "issue_comment" && codexReviewCompleted(action, payload) ? { review_completed: true } : {};
+    return { ...common, number, id: item.id, sender: sender.id, sender_node: sender.node_id, ...extra };
   }
   const reviewHead = contributor && (["opened", "reopened", "synchronize"].includes(action) ||
     (action === "edited" && payload.changes?.base));
@@ -55,6 +82,14 @@ export function pointerFor(event, delivery, payload, env) {
   if (event === "status" && ["success", "failure", "error"].includes(payload.state) &&
       positive(payload.id) && sha.test(payload.sha)) return { ...common, id: payload.id, sha: payload.sha };
   return null;
+}
+
+export function delayFor(event, payload, env) {
+  const pr = payload.pull_request;
+  const contributor = pr?.user?.login && pr.user.login !== env.CONTRIBUTOR;
+  if (event !== "pull_request" || !contributor) return 0;
+  const configured = Number(env.CONTRIBUTOR_REVIEW_DELAY_SECONDS ?? 60);
+  return Number.isInteger(configured) && configured > 0 ? Math.min(configured, 900) : 0;
 }
 
 export async function deliver(message, env, send = fetch) {
@@ -92,7 +127,10 @@ export default {
     if (!payload || typeof payload !== "object") return new Response(null, { status: 400 });
     const pointer = pointerFor(event, delivery, payload, env);
     if (!pointer) return new Response(null, { status: 204 });
-    await env.EVENTS.send({ repositoryId: payload.repository.id, pointer, observe: env.OBSERVE_ONLY !== "false" });
+    const message = { repositoryId: payload.repository.id, pointer, observe: env.OBSERVE_ONLY !== "false" };
+    const delaySeconds = delayFor(event, payload, env);
+    if (delaySeconds > 0) await env.EVENTS.send(message, { delaySeconds });
+    else await env.EVENTS.send(message);
     return new Response(null, { status: 202 });
   },
   async queue(batch, env) {

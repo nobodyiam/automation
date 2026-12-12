@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import worker, { deliver, pointerFor } from "./index.mjs";
+import worker, { delayFor, deliver, pointerFor } from "./index.mjs";
 
 const delivery = "be9a96e9-aab2-4ea8-b107-8eada8e52db9";
 const sha = "a".repeat(40);
@@ -108,6 +108,60 @@ test("delivers contributor lifecycle events for the exact head, including same-r
     assert.equal(pick(inline, { ...feedback, sender: { ...sender, login: env.BOT_LOGIN },
       comment: { id: 42, user: { login: env.BOT_LOGIN } } }), null);
   }
+});
+
+test("delays contributor pull_request events to let external reviewers register without delaying other events", async () => {
+  const guest = { ...pr, draft: false, user: { login: "guest" }, head: { sha, repo: { full_name: "guest/fork" } } };
+  const calls = [];
+  const bindings = { ...env, EVENTS: { send: async (message, options) => calls.push([message, options]) } };
+  assert.equal((await worker.fetch(post("pull_request", { ...base, action: "opened", pull_request: guest }), bindings)).status, 202);
+  assert.deepEqual(calls.at(-1)[1], { delaySeconds: 60 });
+  assert.equal((await worker.fetch(post("pull_request", { ...base, action: "ready_for_review", pull_request: pr }), bindings)).status, 202);
+  assert.equal(calls.at(-1)[1], undefined);
+  assert.equal((await worker.fetch(post(inline, { ...comment, pull_request: guest }), bindings)).status, 202);
+  assert.equal(calls.at(-1)[1], undefined);
+  assert.equal(delayFor("pull_request", { pull_request: guest }, { ...env, CONTRIBUTOR_REVIEW_DELAY_SECONDS: "90" }), 90);
+  assert.equal(delayFor("pull_request", { pull_request: guest }, { ...env, CONTRIBUTOR_REVIEW_DELAY_SECONDS: "0" }), 0);
+  assert.equal(delayFor("pull_request", { pull_request: guest }, { ...env, CONTRIBUTOR_REVIEW_DELAY_SECONDS: "5000" }), 900);
+});
+
+test("marks issue_comment as review_completed only when Codex code_review transitions to completed", () => {
+  const codex = { login: "chatgpt-codex-connector[bot]", id: 17, node_id: "BOT_codex" };
+  const issue = { number: 7, user: { login: "guest" }, pull_request: {} };
+  const summary = (codeSha, codeStatus, securityStatus = "running") =>
+    "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 " +
+    JSON.stringify({
+      code_review: { commit_sha: codeSha, status: codeStatus },
+      security_review: { commit_sha: codeSha, status: securityStatus },
+    }) + " -->";
+  const build = (action, body, previousBody, actor = codex) => pointerFor("issue_comment", delivery, {
+    ...base, action, issue, sender: actor,
+    comment: { id: 60, body, user: actor },
+    ...(previousBody === undefined ? {} : { changes: { body: { from: previousBody } } }),
+  }, env);
+
+  // Initial running comment and security-only completion edit stay on the normal path.
+  assert.equal(build("created", summary(sha, "running")).review_completed, undefined);
+  assert.equal(build(
+    "edited",
+    summary(sha, "completed", "completed"),
+    summary(sha, "completed", "running"),
+  ).review_completed, undefined);
+  assert.equal(build("edited", summary(sha, "completed")).review_completed, undefined);
+  assert.equal(build("edited", summary(sha, "completed"), summary(sha, "running"), sender).review_completed, undefined);
+
+  // Real code_review transitions to completed (same SHA from running, new SHA, or created completed) set the flag.
+  assert.equal(build(
+    "edited",
+    summary(sha, "completed", "running"),
+    summary(sha, "running", "running"),
+  ).review_completed, true);
+  assert.equal(build(
+    "edited",
+    summary(sha, "completed", "completed"),
+    summary("b".repeat(40), "completed", "completed"),
+  ).review_completed, true);
+  assert.equal(build("created", summary(sha, "completed", "completed")).review_completed, true);
 });
 
 test("keeps both projects distinct through queue delivery and rejects mismatched names and forks", async () => {

@@ -1,0 +1,71 @@
+#
+# Copyright 2026 Apollo Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+name: PR Steward Recheck
+run-name: >-
+  ${{ format('{0} · PR #{1} · deferred recheck ({2})', inputs.source_repository, inputs.number, inputs.sha) }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_repository:
+        description: Repository whose deferred contributor PR should be rechecked
+        required: true
+        type: string
+      number:
+        description: Pull request number
+        required: true
+        type: string
+      sha:
+        description: Deferred pull request head SHA
+        required: true
+        type: string
+      delay_seconds:
+        description: Seconds to wait before rechecking the deferred head
+        required: false
+        type: string
+        default: '1230'
+
+permissions: {}
+env:
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  recheck:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    concurrency:
+      group: steward-recheck-${{ inputs.source_repository }}-pr-${{ inputs.number }}-${{ inputs.sha }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - env:
+          CONTROLLER_ACTIONS_TOKEN: ${{ github.token }}
+          CONTROLLER_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SOURCE_REPOSITORY: ${{ inputs.source_repository }}
+          RECHECK_PR: ${{ inputs.number }}
+          RECHECK_HEAD: ${{ inputs.sha }}
+          RECHECK_DELAY_SECONDS: ${{ inputs.delay_seconds }}
+        run: python3 automations/pr-steward/steward.py run-recheck

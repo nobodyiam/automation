@@ -99,6 +99,8 @@ def review_event(api, run, pr, object_id):
     event = {"kind": kind, "id": f"{kind}-{object_id}-{fingerprint}", "body": body,
              "url": item["html_url"], "author": user["login"], "author_type": user["type"],
              "association": item.get("author_association"), "verified_editor": editor}
+    if kind == "pull_request_review" and item.get("commit_id"):
+        event["commit_id"] = item["commit_id"]
     if kind == "pull_request_review_comment":
         event.update(path=item["path"], line=item.get("line"), hunk=item.get("diff_hunk", ""),
                      root=item.get("in_reply_to_id") or object_id)
@@ -115,7 +117,7 @@ def linked_pulls(run):
             if pr.get("url") == f"https://api.github.com/repos/{BASE}/pulls/{pr['number']}"]
 
 
-def status_at_head(api, head, event_id, *, contributors=False):
+def status_at_head(api, head, event_id, *, contributors=False, source_app=None):
     pulls = api.list(f"commits/{head}/pulls?per_page=100")
     eligible = [p for p in pulls if destination(p, contributors=contributors) and p["head"]["sha"] == head]
     if not eligible:
@@ -128,7 +130,10 @@ def status_at_head(api, head, event_id, *, contributors=False):
     ticket = destination(pr, contributors=contributors)
     if not ticket or ticket["head"] != head:
         return None
-    return pr, ticket, {"kind": "status", "id": event_id}
+    event = {"kind": "status", "id": event_id}
+    if source_app:
+        event["source_app"] = source_app
+    return pr, ticket, event
 
 
 def identify_webhook(api, event, contributors):
@@ -145,7 +150,8 @@ def identify_webhook(api, event, contributors):
     if kind == "check_run":
         check = api.get(f"check-runs/{object_id}")
         if check["id"] == object_id and check["status"] == "completed" and check["app"]["slug"] != "github-actions":
-            return status_at_head(api, check["head_sha"], f"check-{object_id}", contributors=contributors)
+            return status_at_head(api, check["head_sha"], f"check-{object_id}",
+                                  contributors=contributors, source_app=check["app"]["slug"])
         return None
     if kind == "status":
         head = event["sha"]
@@ -163,6 +169,8 @@ def identify_webhook(api, event, contributors):
         return pr, ticket, {"kind": "status", "id": f"ready-for-review-{ticket['head']}"}
     actor = {"id": event["sender"], "node_id": event["sender_node"]}
     feedback = review_event(api, {"event": kind, "actor": actor}, pr, object_id)
+    if feedback and kind == "issue_comment" and event.get("review_completed") is True:
+        feedback["review_completed"] = True
     return (pr, ticket, feedback) if feedback else None
 
 
@@ -211,7 +219,8 @@ def identify(api, run, *, contributors=False):
             if (not object_id or number or check["id"] != object_id or check["status"] != "completed"
                     or check["app"]["slug"] == "github-actions"):
                 return None
-            return status_at_head(api, check["head_sha"], f"check-{object_id}")
+            return status_at_head(api, check["head_sha"], f"check-{object_id}",
+                                  source_app=check["app"]["slug"])
         if not number or not object_id:
             return None
         pr = api.get(f"pulls/{number}")

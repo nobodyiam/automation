@@ -104,9 +104,12 @@ jobs:
     if: needs.select.outputs.enabled == 'true' && !inputs.verify_fork_key
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    environment: ${{ needs.select.outputs.environment }}
+    environment:
+      name: ${{ needs.select.outputs.environment }}
+      deployment: false
     permissions:
       contents: read
+      actions: write
     outputs:
       number: ${{ steps.route.outputs.number }}
       reason: ${{ steps.route.outputs.reason }}
@@ -131,9 +134,20 @@ jobs:
           permission-statuses: read
       - id: route
         env:
+          RECEIPT_READ_TOKEN: ${{ github.token }}
+          CONTROLLER_ACTIONS_TOKEN: ${{ github.token }}
+          OBSERVE_ONLY: ${{ inputs.observe_only }}
           GH_TOKEN: ${{ steps.upstream.outputs.token }}
           PR_STEWARD_BOT_LOGIN: ${{ format('{0}[bot]', steps.upstream.outputs.app-slug) }}
         run: python3 automations/pr-steward/steward.py route
+      - if: steps.route.outputs.defer_receipt != '' && !inputs.observe_only
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.route.outputs.defer_receipt }}
+          path: ${{ runner.temp }}/steward/defer.json
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
 
   handle:
     name: >-

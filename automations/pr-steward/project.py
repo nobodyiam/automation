@@ -60,10 +60,16 @@ def parse_webhook(raw):
         "status": {"id", "sha"},
         "workflow_run": {"id", "run_attempt"},
     }
+    optional_flags = {
+        "issue_comment": {"review_completed"},
+        "pull_request": {"recheck"},
+    }
     if not isinstance(event, dict) or not isinstance(event.get("event"), str):
         raise ValueError("Invalid webhook pointer")
     expected = fields.get(event["event"])
-    if not expected or event.keys() != expected | {"event", "delivery"}:
+    allowed_flags = optional_flags.get(event["event"], set())
+    required = (expected or set()) | {"event", "delivery"}
+    if not expected or not (required <= event.keys() <= required | allowed_flags):
         raise ValueError("Unexpected webhook fields")
     if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", str(event["delivery"])):
         raise ValueError("Invalid delivery ID")
@@ -76,6 +82,9 @@ def parse_webhook(raw):
         else:
             valid = type(value) is int and 0 < value <= 2 ** 53 - 1
         if not valid:
+            raise ValueError(f"Invalid webhook field: {key}")
+    for key in allowed_flags & event.keys():
+        if type(event[key]) is not bool:
             raise ValueError(f"Invalid webhook field: {key}")
     return event
 

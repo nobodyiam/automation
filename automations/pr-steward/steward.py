@@ -18,20 +18,25 @@
 
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import time
+import uuid
 
 import contributor
 from events import AUTHOR, BASE, CONTROLLER, FORK, PROJECT_DIR, destination, identify
 from github_io import GitHub, InvalidReplacement, UnpublishableEdit, fetch_evidence, push_fork, verify_fork_key
 from project import dispatch_input, write_prompt
 from review import (
-    awaiting_decision, ci_evidence, conversation, decision_tag, discussion_digest, existing_clean_review,
-    inline_digest, marker, ready_checks, ready_receipt, review_in_progress, review_state, safe_text, thread_fix_tag,
-    trusted_reviewer, was_sent,
+    RECHECK_BUFFER_SECONDS, RECHECK_DELAY_SECONDS, awaiting_decision, ci_evidence, conversation,
+    decision_tag, defer_remaining_seconds, discussion_digest, existing_clean_review,
+    external_review_completed, has_verified_artifact, inline_digest, marker, ready_checks,
+    ready_receipt, review_in_progress, review_state, safe_text, thread_fix_tag, trusted_reviewer,
+    was_sent,
 )
 
 
@@ -77,6 +82,57 @@ def dispatch(run, final_only, attempt):
     })
 
 
+def schedule_recheck(ticket, first_seen=None, *, folder=None, recheck=False, now=None):
+    if os.environ.get("OBSERVE_ONLY") == "true":
+        return
+    token = os.environ.get("CONTROLLER_ACTIONS_TOKEN")
+    branch = os.environ.get("CONTROLLER_DEFAULT_BRANCH")
+    if not token or not branch:
+        return
+    if first_seen is None:
+        delay = RECHECK_DELAY_SECONDS
+        receipt_name = contributor.defer_receipt_key(ticket)
+    else:
+        if not recheck or contributor.has_receipt(contributor.rearm_receipt_key(ticket)):
+            return
+        remaining = defer_remaining_seconds(first_seen, now=now)
+        if not remaining:
+            return
+        delay = math.ceil(remaining) + RECHECK_BUFFER_SECONDS
+        receipt_name = contributor.rearm_receipt_key(ticket)
+    GitHub(CONTROLLER, token).post("actions/workflows/pr-steward-recheck.yml/dispatches", {
+        "ref": branch,
+        "inputs": {
+            "source_repository": BASE,
+            "number": str(ticket["number"]),
+            "sha": ticket["head"],
+            "delay_seconds": str(delay),
+        },
+    })
+    if folder is None and "RUNNER_TEMP" in os.environ:
+        folder = Path(os.environ["RUNNER_TEMP"]) / "steward"
+    if folder is not None:
+        folder.mkdir(parents=True, exist_ok=True)
+        save(folder / "defer.json", {"number": ticket["number"], "head": ticket["head"]})
+    output("defer_receipt", receipt_name)
+
+
+def run_recheck(*, sleep_fn=time.sleep):
+    branch = os.environ["CONTROLLER_DEFAULT_BRANCH"]
+    if os.environ.get("GITHUB_REF") != f"refs/heads/{branch}":
+        raise ValueError("Expected a recheck on the controller's default branch")
+    number = int(os.environ["RECHECK_PR"])
+    head = os.environ["RECHECK_HEAD"]
+    delay = int(os.environ.get("RECHECK_DELAY_SECONDS") or RECHECK_DELAY_SECONDS)
+    if number <= 0 or not re.fullmatch(r"[0-9a-f]{40}", head) or not 0 <= delay <= RECHECK_DELAY_SECONDS + 60:
+        raise ValueError("Invalid deferred recheck input")
+    if delay:
+        sleep_fn(delay)
+    pointer = {"event": "pull_request", "delivery": str(uuid.uuid4()),
+               "number": number, "sha": head, "recheck": True}
+    dispatch({"webhook": pointer}, False, 0)
+
+
 def comments_for(api, number):
     return api.list(f"issues/{number}/comments?per_page=100")
 
@@ -107,7 +163,7 @@ def current_event(api, run):
     return current
 
 
-def route(api, run, final_only):
+def route(api, run, final_only, *, folder=None):
     if "webhook" in run:
         print(f"Webhook {run['webhook']['delivery']}: {run['webhook']['event']}")
     else:
@@ -118,8 +174,16 @@ def route(api, run, final_only):
         return
     pr, ticket, event = current
     if pr["user"]["login"] != AUTHOR:
-        new_diff = run.get("webhook", {}).get("event") == "pull_request"
-        if not contributor.needs_review(api, ticket, new_diff):
+        webhook = run.get("webhook", {})
+        new_diff = webhook.get("event") == "pull_request"
+        is_recheck = bool(webhook.get("recheck"))
+        review_completed = external_review_completed(event, ticket["head"])
+        if not contributor.needs_review(
+            api, ticket, new_diff, review_completed=review_completed,
+            on_defer=lambda deferred, first_seen: schedule_recheck(
+                deferred, first_seen, folder=folder, recheck=is_recheck,
+            ),
+        ):
             return
         reason = "contributor review"
         output("review_head", ticket["head"])
@@ -164,25 +228,7 @@ def skip_key(ticket):
 
 
 def already_skipped(ticket):
-    token = os.environ.get("RECEIPT_READ_TOKEN")
-    if not token:
-        return False
-    controller = GitHub(CONTROLLER, token)
-    name = skip_key(ticket)
-    try:
-        artifacts = controller.get(f"actions/artifacts?name={name}&per_page=100")["artifacts"]
-        for artifact in artifacts:
-            run = artifact.get("workflow_run") or {}
-            if (artifact["expired"] or artifact["name"] != name or run.get("head_sha") != os.environ["GITHUB_SHA"]
-                    or run.get("head_branch") != os.environ["CONTROLLER_DEFAULT_BRANCH"]):
-                continue
-            origin = controller.get(f"actions/runs/{run['id']}")
-            if (origin["event"] == "workflow_dispatch" and origin["conclusion"] == "success"
-                    and origin["path"].split("@")[0] == ".github/workflows/pr-steward.yml"):
-                return True
-    except (subprocess.SubprocessError, OSError, ValueError):
-        print("Skip receipt unavailable; checking the feedback again.")
-    return False
+    return has_verified_artifact(skip_key(ticket), client_cls=GitHub)
 
 
 def prepare(api, run, final_only, folder, attempt=0):
@@ -495,6 +541,9 @@ def recover(api, run, final_only, attempt):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "run-recheck":
+        run_recheck()
+        sys.exit(0)
     api = GitHub(BASE)
     if sys.argv[1] == "verify-fork-key":
         run, _, _ = load_run(api)
@@ -511,7 +560,7 @@ if __name__ == "__main__":
         for attempt_number in range(2):
             try:
                 run, final_only, _ = load_run(api)
-                route(api, run, final_only)
+                route(api, run, final_only, folder=folder)
                 break
             except (subprocess.SubprocessError, OSError, RuntimeError):
                 if attempt_number:
@@ -520,13 +569,22 @@ if __name__ == "__main__":
         sys.exit(0)
     if sys.argv[1] in {"prepare-contributor", "publish-contributor", "retry-contributor"}:
         number, head = int(os.environ["VERIFIED_PR"]), os.environ["VERIFIED_HEAD"]
+        run, final_only, attempt = load_run(api)
+        is_recheck = bool((run or {}).get("webhook", {}).get("recheck"))
+        on_defer = lambda deferred, first_seen: schedule_recheck(
+            deferred, first_seen, folder=folder, recheck=is_recheck,
+        )
         if sys.argv[1] == "prepare-contributor":
-            if contributor.prepare(api, number, head, folder):
+            mode = contributor.prepare(api, number, head, folder, on_defer=on_defer)
+            if mode == "assess":
                 output("model", "true")
                 output("active", "true")
-        elif sys.argv[1] == "retry-contributor" or not contributor.publish(api, number, head, folder):
-            run, final_only, attempt = load_run(api)
-            if attempt < 2 and contributor.live_pr(api, number, head):
+            elif mode == "publish":
+                output("active", "true")
+        elif sys.argv[1] == "retry-contributor" or not contributor.publish(
+            api, number, head, folder, emit=output, on_defer=on_defer,
+        ):
+            if attempt < 1 and contributor.live_pr(api, number, head):
                 dispatch(run, final_only, attempt + 1)
         sys.exit(0)
     run, final_only, attempt = load_run(api)
