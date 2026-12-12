@@ -44,7 +44,8 @@ EXTERNAL_REVIEW_BOTS = {"chatgpt-codex-connector[bot]", "coderabbitai[bot]"}
 EXTERNAL_REVIEW_APPS = {"coderabbitai", "chatgpt-codex-connector"}
 ACTIVE_REVIEW_STATUSES = {"queued", "pending", "running", "in_progress"}
 REVIEW_PROGRESS_TTL = 20 * 60
-RECHECK_DELAY_SECONDS = REVIEW_PROGRESS_TTL + 30
+RECHECK_BUFFER_SECONDS = 30
+RECHECK_DELAY_SECONDS = REVIEW_PROGRESS_TTL + RECHECK_BUFFER_SECONDS
 CODERABBIT_PROGRESS_PATTERN = (
     r"<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->(.*?)"
     r"<!-- end of auto-generated comment: review in progress by coderabbit.ai -->"

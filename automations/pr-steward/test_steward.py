@@ -1223,37 +1223,69 @@ class ContributorReview(unittest.TestCase):
             self.assertEqual(1, len(dispatches))
             self.assertFalse((self.folder / "output").exists())
 
-            # If a delayed artifact upload causes a recheck to arrive 45s early (19m15s old), run_recheck waits
-            # out the remaining deadline and route re-arms once for the remaining time if woken early.
-            from datetime import datetime, timezone
-            early_now = datetime(2026, 12, 12, 0, 20, 45, tzinfo=timezone.utc)
-            artifacts[defer_key]["created_at"] = "2026-12-12T00:01:30Z"
-            slept = []
+            # Simulate a 6-minute artifact upload delay under a 1,500-second (25-minute) per-job timeout budget:
+            # Job 1 finishes within 1,500s and dispatches the marked recheck; route re-arms once for the remaining
+            # time, and Job 2 finishes within 1,500s to reach assessment without any extra external webhook.
+            from datetime import datetime, timedelta, timezone
+            clock = [datetime(2026, 12, 12, 0, 0, 0, tzinfo=timezone.utc)]
+            artifacts.clear()
             dispatches.clear()
-            with patch.dict(os.environ, {"RECHECK_PR": "7", "RECHECK_HEAD": HEAD, "RECHECK_DELAY_SECONDS": "1230"}):
-                steward.run_recheck(sleep_fn=slept.append, now=early_now)
-            self.assertEqual([1230, 50], slept)
-            replayed = {"webhook": project.parse_webhook(dispatches[0][1]["inputs"]["webhook_event"])}
-            self.assertTrue(replayed["webhook"]["recheck"])
+            (self.folder / "output").unlink(missing_ok=True)
 
-            dispatches.clear()
+            def run_recheck_within_budget(inputs, budget_seconds=1500):
+                job_slept = 0
+                def advance(seconds):
+                    nonlocal job_slept
+                    job_slept += seconds
+                    self.assertLessEqual(job_slept, budget_seconds)
+                    clock[0] += timedelta(seconds=seconds)
+                with patch.dict(os.environ, {"RECHECK_PR": inputs["number"], "RECHECK_HEAD": inputs["sha"],
+                                             "RECHECK_DELAY_SECONDS": inputs["delay_seconds"]}):
+                    steward.run_recheck(sleep_fn=advance)
+                return job_slept
+
             with patch("review.datetime") as mock_dt:
-                mock_dt.now.return_value = early_now
+                mock_dt.now.side_effect = lambda tz=None: clock[0]
                 mock_dt.fromisoformat.side_effect = datetime.fromisoformat
-                steward.route(self.api, replayed, False, folder=self.folder)
-            self.assertEqual(1, len(dispatches))
-            self.assertEqual("actions/workflows/pr-steward-recheck.yml/dispatches", dispatches[0][0])
-            self.assertEqual("50", dispatches[0][1]["inputs"]["delay_seconds"])
-            rearm_key = contributor.rearm_receipt_key(ticket)
-            self.assertIn(f"defer_receipt={rearm_key}", (self.folder / "output").read_text())
-            artifacts[rearm_key] = {"name": rearm_key, "expired": False, "created_at": "2026-12-12T00:20:45Z",
-                                    "workflow_run": {"head_sha": HEAD, "head_branch": "main", "id": 1}}
-            (self.folder / "output").unlink()
-            with patch("review.datetime") as mock_dt:
-                mock_dt.now.return_value = early_now
-                mock_dt.fromisoformat.side_effect = datetime.fromisoformat
-                steward.route(self.api, replayed, False, folder=self.folder)
-            self.assertEqual(1, len(dispatches))
+
+                # T=00:00: initial PR event defers and arms Recheck Job 1 (1,230s); artifact lands 6m late at 06:00.
+                steward.route(self.api, self.run, False, folder=self.folder)
+                self.assertEqual(1, len(dispatches))
+                first_recheck_inputs = dispatches.pop()[1]["inputs"]
+                artifacts[defer_key] = {"name": defer_key, "expired": False, "created_at": "2026-12-12T00:06:00Z",
+                                        "workflow_run": {"head_sha": HEAD, "head_branch": "main", "id": 1}}
+
+                # Job 1 sleeps 1,230s (<= 1,500s budget) to T=20:30 and dispatches the marked recheck.
+                self.assertEqual(1230, run_recheck_within_budget(first_recheck_inputs))
+                self.assertEqual("actions/workflows/pr-steward.yml/dispatches", dispatches[0][0])
+                first_replay = {"webhook": project.parse_webhook(dispatches.pop()[1]["inputs"]["webhook_event"])}
+                self.assertTrue(first_replay["webhook"]["recheck"])
+
+                # T=20:30: 5m30s (330s) remain before 26:00; route re-arms once for 360s and records rearm_receipt.
+                (self.folder / "output").unlink(missing_ok=True)
+                steward.route(self.api, first_replay, False, folder=self.folder)
+                self.assertEqual(1, len(dispatches))
+                self.assertEqual("actions/workflows/pr-steward-recheck.yml/dispatches", dispatches[0][0])
+                second_recheck_inputs = dispatches.pop()[1]["inputs"]
+                self.assertEqual("360", second_recheck_inputs["delay_seconds"])
+                rearm_key = contributor.rearm_receipt_key(ticket)
+                self.assertIn(f"defer_receipt={rearm_key}", (self.folder / "output").read_text())
+                artifacts[rearm_key] = {"name": rearm_key, "expired": False,
+                                        "created_at": clock[0].isoformat().replace("+00:00", "Z"),
+                                        "workflow_run": {"head_sha": HEAD, "head_branch": "main", "id": 1}}
+
+                # A duplicate early replay cannot re-arm a second time.
+                (self.folder / "output").unlink()
+                steward.route(self.api, first_replay, False, folder=self.folder)
+                self.assertEqual([], dispatches)
+
+                # Job 2 sleeps 360s (<= 1,500s budget) to T=26:30 (>= 26:00 deadline) and reaches assessment.
+                self.assertEqual(360, run_recheck_within_budget(second_recheck_inputs))
+                second_replay = {"webhook": project.parse_webhook(dispatches.pop()[1]["inputs"]["webhook_event"])}
+                (self.folder / "output").unlink(missing_ok=True)
+                steward.route(self.api, second_replay, False, folder=self.folder)
+                self.assertIn("review_head=" + HEAD, (self.folder / "output").read_text())
+                self.assertEqual("assess", contributor.prepare(self.api, 7, HEAD, self.folder))
 
             # Prepare also schedules a recheck if external review first appears between route and prepare.
             artifacts.clear()

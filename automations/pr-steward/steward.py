@@ -32,10 +32,11 @@ from events import AUTHOR, BASE, CONTROLLER, FORK, PROJECT_DIR, destination, ide
 from github_io import GitHub, InvalidReplacement, UnpublishableEdit, fetch_evidence, push_fork, verify_fork_key
 from project import dispatch_input, write_prompt
 from review import (
-    RECHECK_DELAY_SECONDS, awaiting_decision, ci_evidence, conversation, decision_tag,
-    defer_remaining_seconds, discussion_digest, existing_clean_review, external_review_completed,
-    has_verified_artifact, inline_digest, marker, ready_checks, ready_receipt, review_in_progress,
-    review_state, safe_text, thread_fix_tag, trusted_reviewer, was_sent,
+    RECHECK_BUFFER_SECONDS, RECHECK_DELAY_SECONDS, awaiting_decision, ci_evidence, conversation,
+    decision_tag, defer_remaining_seconds, discussion_digest, existing_clean_review,
+    external_review_completed, has_verified_artifact, inline_digest, marker, ready_checks,
+    ready_receipt, review_in_progress, review_state, safe_text, thread_fix_tag, trusted_reviewer,
+    was_sent,
 )
 
 
@@ -97,7 +98,7 @@ def schedule_recheck(ticket, first_seen=None, *, folder=None, recheck=False, now
         remaining = defer_remaining_seconds(first_seen, now=now)
         if not remaining:
             return
-        delay = max(5, math.ceil(remaining) + 5)
+        delay = math.ceil(remaining) + RECHECK_BUFFER_SECONDS
         receipt_name = contributor.rearm_receipt_key(ticket)
     GitHub(CONTROLLER, token).post("actions/workflows/pr-steward-recheck.yml/dispatches", {
         "ref": branch,
@@ -116,7 +117,7 @@ def schedule_recheck(ticket, first_seen=None, *, folder=None, recheck=False, now
     output("defer_receipt", receipt_name)
 
 
-def run_recheck(*, sleep_fn=time.sleep, now=None):
+def run_recheck(*, sleep_fn=time.sleep):
     branch = os.environ["CONTROLLER_DEFAULT_BRANCH"]
     if os.environ.get("GITHUB_REF") != f"refs/heads/{branch}":
         raise ValueError("Expected a recheck on the controller's default branch")
@@ -127,10 +128,6 @@ def run_recheck(*, sleep_fn=time.sleep, now=None):
         raise ValueError("Invalid deferred recheck input")
     if delay:
         sleep_fn(delay)
-    first_seen = contributor.defer_started_at({"number": number, "head": head})
-    remaining = defer_remaining_seconds(first_seen, now=now) if first_seen else 0
-    if remaining:
-        sleep_fn(min(RECHECK_DELAY_SECONDS, math.ceil(remaining) + 5))
     pointer = {"event": "pull_request", "delivery": str(uuid.uuid4()),
                "number": number, "sha": head, "recheck": True}
     dispatch({"webhook": pointer}, False, 0)
