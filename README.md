@@ -35,15 +35,33 @@ The workflow runs on the default branch of this automation repository. Upstream 
 | Location | Setting | Used for |
 | --- | --- | --- |
 | Controller repository variable | `PR_STEWARD_ACTIVE_PROJECTS` | Whitespace-separated upstream names enabled for processing. Remove a name to keep receiving events while pausing handling. |
-| Controller repository variable | `PR_STEWARD_MODEL` | Codex model ID for assessments across all enabled projects. |
-| Controller repository variable | `PR_STEWARD_REASONING_EFFORT` | Codex reasoning effort for those assessments. Choose a level supported by the selected model. |
+| Controller repository variable | `PR_STEWARD_MODEL` | Codex model for the controller owner's PRs, including fixes and final review. |
+| Controller repository variable | `PR_STEWARD_REASONING_EFFORT` | Reasoning effort for the owner's PRs. |
+| Controller repository variable | `PR_STEWARD_CONTRIBUTOR_MODEL` | Model for advisory reviews of other authors' PRs. Defaults to `gpt-6.2-sol`. |
+| Controller repository variable | `PR_STEWARD_CONTRIBUTOR_REASONING_EFFORT` | Reasoning effort for advisory reviews. Defaults to `medium`. |
+| Controller repository variable | `PR_STEWARD_CONTRIBUTOR_MAX_ROUNDS` | Maximum automatic assessment rounds per upstream PR. Defaults to `5`. Set to `0` to pause new contributor assessments. |
 | Controller repository secret | `OPENAI_API_KEY` | Calls Codex in the isolated assessment job. |
 | Project environment variable | `PR_STEWARD_UPSTREAM_APP_ID` | GitHub App used to read and respond to the upstream PR. |
 | Project environment variable | `PR_STEWARD_AUTO_RESOLVE` | Set to `true` after granting the installed App Contents write on the upstream. Only final assessments with verified fixing commits request a separate short-lived token for GitHub's thread-resolution mutation. With this setting off, Steward posts the verified commit links and waits for someone to resolve the threads before sending a final notice. |
 | Project environment secret | `PR_STEWARD_UPSTREAM_APP_PRIVATE_KEY` | Signs short-lived upstream installation tokens. Configure Contents, Checks, Commit statuses and Issues read, Pull requests and Actions write. The App posts replies and handoffs under its bot account. |
 | Project environment secret | Secret named by `fork_push_secret` in the profile | Pushes the fix to the original branch. The matching write-enabled deploy key belongs to the contributor's fork. |
 
-To change the model or reasoning effort for new runs, edit the repository variables under **Settings → Secrets and variables → Actions → Variables**. An unset variable uses the corresponding Codex default.
+Edit these variables under **Settings → Secrets and variables → Actions → Variables**.
+Choose a reasoning effort supported by the selected model. Unset owner settings use Codex
+defaults. Contributor settings are independent and apply to every enabled project.
+
+Steward checks the round limit inside the per-PR queue. After fetching the snapshots,
+it records a small Actions artifact containing only the head SHA before starting Codex.
+Each automatic dispatch that gets this far counts once, even if the model fails or
+the discussion changes before publication. An automatic retry is a new dispatch.
+Waiting for checks and reusing a verified clean result cost no rounds. An invalid
+limit skips new assessments and logs a warning.
+
+The count starts when this version is deployed and spans new commits and controller
+updates. Only retained round artifacts count (up to 90 days). Deleting a run or its
+artifact can free a round. Manually rerunning a job in the same run can incur additional
+charges. At the limit Steward skips Codex without posting a review. Raise the limit
+to allow another assessment on the next eligible event. Owner PRs have no such limit.
 
 The two Apollo profiles share the protected `pr-steward-apollo` environment and GitHub App.
 Each installation token is scoped to the selected upstream. The owner publisher selects

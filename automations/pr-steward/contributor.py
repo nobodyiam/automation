@@ -6,7 +6,7 @@ import os
 import re
 import subprocess
 
-from events import AUTHOR, BASE, PROJECT_DIR, destination, our_comment
+from events import AUTHOR, BASE, CONTROLLER, PROJECT_DIR, destination, our_comment
 from github_io import GitHub
 from project import write_prompt
 from review import (
@@ -18,6 +18,52 @@ from review import (
 
 def receipt(ticket):
     return marker(f"contributor-review-{ticket['base_ref']}-{ticket['head']}")
+
+
+def round_receipt_key(number):
+    # A new commit, deployment or base branch must not reset the PR's allowance.
+    key = hashlib.sha256(f"{BASE}#{number}".encode()).hexdigest()
+    return f"steward-contributor-round-{key}"
+
+
+def next_round(number):
+    """Check inside the per-PR queue. The assess job records the round just before Codex."""
+    raw = os.environ.get("PR_STEWARD_CONTRIBUTOR_MAX_ROUNDS", "").strip() or "5"
+    if not re.fullmatch(r"[0-9]+", raw):
+        print("::warning::Invalid PR_STEWARD_CONTRIBUTOR_MAX_ROUNDS. Skipping contributor assessment.")
+        return None
+    limit = int(raw)
+    if not limit:
+        print(f"Contributor assessments disabled for PR #{number}.")
+        return None
+
+    name = round_receipt_key(number)
+    controller = GitHub(CONTROLLER, os.environ["RECEIPT_READ_TOKEN"])
+    branch = os.environ["CONTROLLER_DEFAULT_BRANCH"]
+    used = set()
+    page = 1
+    while True:
+        # Unlike a cached verdict, failed and superseded model calls also cost money.
+        # Let lookup failures stop preparation rather than assuming an empty history.
+        artifacts = controller.get(f"actions/artifacts?name={name}&per_page=100&page={page}")["artifacts"]
+        for artifact in artifacts:
+            run = artifact.get("workflow_run") or {}
+            if (artifact["expired"] or artifact["name"] != name or run.get("head_branch") != branch
+                    or str(run.get("head_repository_id")) != os.environ["GITHUB_REPOSITORY_ID"]
+                    or run["id"] in used):
+                continue
+            origin = controller.get(f"actions/runs/{run['id']}")
+            if (origin["event"] == "workflow_dispatch"
+                    and origin["path"].split("@")[0] == ".github/workflows/pr-steward.yml"):
+                used.add(run["id"])
+                if len(used) >= limit:
+                    print(f"PR #{number} reached its {limit}-round contributor review limit. Skipping Codex.")
+                    return None
+        if len(artifacts) < 100:
+            break
+        page += 1
+    print(f"PR #{number} contributor review round {len(used) + 1} of {limit}.")
+    return name
 
 
 def defer_receipt_key(ticket):

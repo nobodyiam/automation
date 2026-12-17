@@ -123,6 +123,21 @@ class GitHubFixture:
 
 
 class Projects(unittest.TestCase):
+    def test_workflow_separates_contributor_and_owner_model_settings(self):
+        workflow = project.PROJECTS.parent / ".github" / "workflows" / "pr-steward-handle.yml"
+        worker = workflow.read_text()
+        prepare, assess = worker.split("\n  assess:\n")
+        self.assertIn("PR_STEWARD_CONTRIBUTOR_MAX_ROUNDS: ${{ vars.PR_STEWARD_CONTRIBUTOR_MAX_ROUNDS }}", prepare)
+        self.assertIn("round_receipt: ${{ steps.prepare.outputs.round_receipt }}", prepare)
+        before, codex = assess.split("uses: openai/codex-action@")
+        self.assertIn("if: inputs.review_head != ''\n        uses: actions/upload-artifact@", before)
+        self.assertIn("name: ${{ needs.prepare.outputs.round_receipt }}", before)
+        self.assertIn("path: ${{ runner.temp }}/review-head.txt", before)
+        for field, variable, default in (("model", "MODEL", "gpt-6.2-sol"),
+                                         ("effort", "REASONING_EFFORT", "medium")):
+            self.assertIn(f"{field}: ${{{{ inputs.review_head && (vars.PR_STEWARD_CONTRIBUTOR_{variable}"
+                          f" || '{default}') || vars.PR_STEWARD_{variable} }}}}", codex)
+
     def test_profile_keys_are_explicitly_passed_to_the_reusable_workflow(self):
         workflows = project.PROJECTS.parent / ".github" / "workflows"
         caller = (workflows / "pr-steward.yml").read_text().split("  handle:\n", 1)[1]
@@ -830,6 +845,77 @@ class Handling(unittest.TestCase):
             self.assertTrue(review.ready_checks(self.api, ticket, state))
             items.append({"name": "optional", "status": "IN_PROGRESS"})
             self.assertFalse(review.ready_checks(self.api, ticket, state))
+
+
+class ContributorRounds(unittest.TestCase):
+    def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.stack.enter_context(patch.dict(os.environ, {
+            "CONTROLLER_DEFAULT_BRANCH": "main", "GITHUB_REPOSITORY_ID": "42",
+            "RECEIPT_READ_TOKEN": "read", "PR_STEWARD_CONTRIBUTOR_MAX_ROUNDS": "",
+        }))
+        self.name = contributor.round_receipt_key(7)
+        self.client = self.stack.enter_context(patch.object(contributor, "GitHub"))
+        self.artifacts = []
+        self.origin = {"path": ".github/workflows/pr-steward.yml", "event": "workflow_dispatch",
+                       "conclusion": "failure"}
+        self.client.return_value.get.side_effect = self.lookup
+
+    def artifact(self, run_id, **changes):
+        run = {"head_branch": "main", "head_repository_id": 42, "id": run_id, "head_sha": BASE_SHA}
+        return {"expired": False, "name": self.name, "workflow_run": {**run, **changes}}
+
+    def lookup(self, path):
+        if path.startswith("actions/runs/"):
+            return self.origin
+        self.assertTrue(path.startswith(f"actions/artifacts?name={self.name}&per_page=100&page="))
+        start = (int(path.split("=")[-1]) - 1) * 100
+        return {"artifacts": self.artifacts[start:start + 100]}
+
+    def outputs(self, mode):
+        with patch.object(contributor, "prepare", return_value=mode), patch.object(steward, "output") as emit:
+            steward.prepare_contributor(None, 7, HEAD, None, on_defer=None)
+            return dict(call.args for call in emit.call_args_list)
+
+    def test_default_allows_fifth_and_stops_sixth_even_after_failures_and_deploys(self):
+        self.artifacts = [self.artifact(i) for i in range(1, 5)]
+        with patch.dict(os.environ, {"GITHUB_SHA": HEAD}):
+            self.assertEqual({"round_receipt": self.name, "model": "true", "active": "true"},
+                             self.outputs("assess"))
+            self.client.assert_called_with(CONTROLLER, "read")
+            self.artifacts.append(self.artifact(5))
+            self.assertEqual({}, self.outputs("assess"))
+        self.assertNotEqual(self.name, contributor.round_receipt_key(8))
+        with patch.object(contributor, "BASE", "apolloconfig/apollo-java"):
+            self.assertNotEqual(self.name, contributor.round_receipt_key(7))
+
+    def test_zero_and_malformed_limits_stop_new_calls_but_allow_cached_publication(self):
+        for limit in ("0", "-1", "invalid", "2.5"):
+            with self.subTest(limit=limit), patch.dict(os.environ, {"PR_STEWARD_CONTRIBUTOR_MAX_ROUNDS": limit}):
+                self.assertEqual({}, self.outputs("assess"))
+                self.assertEqual({"active": "true"}, self.outputs("publish"))
+                self.assertEqual({}, self.outputs(False))
+        self.client.assert_not_called()
+
+    def test_only_distinct_controller_dispatches_count_across_pages(self):
+        self.artifacts = [dict(self.artifact(i), expired=True) for i in range(100)]
+        self.artifacts += [self.artifact(101, head_branch="topic"), self.artifact(102, head_repository_id=99),
+                           self.artifact(103), self.artifact(103), self.artifact(104)]
+        with patch.dict(os.environ, {"PR_STEWARD_CONTRIBUTOR_MAX_ROUNDS": "3"}):
+            self.assertEqual(self.name, contributor.next_round(7))
+            self.artifacts.append(self.artifact(105))
+            self.assertIsNone(contributor.next_round(7))
+            for override in ({"event": "pull_request"}, {"path": ".github/workflows/other.yml"}):
+                with patch.dict(self.origin, override):
+                    self.assertEqual(self.name, contributor.next_round(7))
+
+    def test_receipt_api_failure_cannot_enable_an_assessment(self):
+        self.client.return_value.get.side_effect = RuntimeError("lookup failed")
+        with patch.object(contributor, "prepare", return_value="assess"), patch.object(steward, "output") as emit:
+            with self.assertRaisesRegex(RuntimeError, "lookup failed"):
+                steward.prepare_contributor(None, 7, HEAD, None, on_defer=None)
+        emit.assert_not_called()
 
 
 class ContributorReview(unittest.TestCase):

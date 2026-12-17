@@ -231,6 +231,19 @@ def already_skipped(ticket):
     return has_verified_artifact(skip_key(ticket), client_cls=GitHub)
 
 
+def prepare_contributor(api, number, head, folder, *, on_defer):
+    mode = contributor.prepare(api, number, head, folder, on_defer=on_defer)
+    if mode == "assess":
+        receipt = contributor.next_round(number)
+        if not receipt:
+            return
+        output("round_receipt", receipt)
+        output("model", "true")
+    elif mode != "publish":
+        return
+    output("active", "true")
+
+
 def prepare(api, run, final_only, folder, attempt=0):
     current = current_event(api, run)
     if not current:
@@ -575,12 +588,7 @@ if __name__ == "__main__":
             deferred, first_seen, folder=folder, recheck=is_recheck,
         )
         if sys.argv[1] == "prepare-contributor":
-            mode = contributor.prepare(api, number, head, folder, on_defer=on_defer)
-            if mode == "assess":
-                output("model", "true")
-                output("active", "true")
-            elif mode == "publish":
-                output("active", "true")
+            prepare_contributor(api, number, head, folder, on_defer=on_defer)
         elif sys.argv[1] == "retry-contributor" or not contributor.publish(
             api, number, head, folder, emit=output, on_defer=on_defer,
         ):
