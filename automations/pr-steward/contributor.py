@@ -10,7 +10,7 @@ from events import AUTHOR, BASE, CONTROLLER, PROJECT_DIR, destination, our_comme
 from github_io import GitHub
 from project import write_prompt
 from review import (
-    MAX_RESPONSE_LENGTH, conversation, discussion_digest, external_review_in_progress,
+    MAX_RESPONSE_LENGTH, assessment_out_of_quota, conversation, discussion_digest, external_review_in_progress,
     has_verified_artifact, marker, ready_checks, review_state, safe_text, verified_artifact_created_at,
     was_sent,
 )
@@ -26,6 +26,25 @@ def round_receipt_key(number):
     return f"steward-contributor-round-{key}"
 
 
+def _round_run_ids(controller, name):
+    branch = os.environ["CONTROLLER_DEFAULT_BRANCH"]
+    page = 1
+    seen = set()
+    while True:
+        artifacts = controller.get(f"actions/artifacts?name={name}&per_page=100&page={page}")["artifacts"]
+        for artifact in artifacts:
+            run = artifact.get("workflow_run") or {}
+            if (artifact["expired"] or artifact["name"] != name or run.get("head_branch") != branch
+                    or str(run.get("head_repository_id")) != os.environ["GITHUB_REPOSITORY_ID"]
+                    or run["id"] in seen):
+                continue
+            seen.add(run["id"])
+            yield run["id"]
+        if len(artifacts) < 100:
+            return
+        page += 1
+
+
 def next_round(number):
     """Check inside the per-PR queue. The assess job records the round just before Codex."""
     raw = os.environ.get("PR_STEWARD_CONTRIBUTOR_MAX_ROUNDS", "").strip() or "5"
@@ -39,30 +58,29 @@ def next_round(number):
 
     name = round_receipt_key(number)
     controller = GitHub(CONTROLLER, os.environ["RECEIPT_READ_TOKEN"])
-    branch = os.environ["CONTROLLER_DEFAULT_BRANCH"]
-    used = set()
-    page = 1
-    while True:
-        # Unlike a cached verdict, failed and superseded model calls also cost money.
-        # Let lookup failures stop preparation rather than assuming an empty history.
-        artifacts = controller.get(f"actions/artifacts?name={name}&per_page=100&page={page}")["artifacts"]
-        for artifact in artifacts:
-            run = artifact.get("workflow_run") or {}
-            if (artifact["expired"] or artifact["name"] != name or run.get("head_branch") != branch
-                    or str(run.get("head_repository_id")) != os.environ["GITHUB_REPOSITORY_ID"]
-                    or run["id"] in used):
+    used = 0
+    quota_runs = None
+    # Let receipt lookup failures stop preparation rather than assuming an empty history.
+    for run_id in _round_run_ids(controller, name):
+        origin = controller.get(f"actions/runs/{run_id}")
+        if (origin["event"] != "workflow_dispatch"
+                or origin["path"].split("@")[0] != ".github/workflows/pr-steward.yml"):
+            continue
+        if origin["conclusion"] == "failure" and origin.get("run_attempt", 0) > 0:
+            if quota_runs is None:
+                quota_runs = set(_round_run_ids(controller, name + "-quota"))
+            # Older runs have no quota receipt. Manual reruns share an ID, so
+            # a quota failure must not erase an earlier chargeable attempt.
+            attempts = origin["run_attempt"]
+            if ((attempts == 1 and run_id in quota_runs)
+                    or all(assessment_out_of_quota(controller, run_id, n) for n in range(1, attempts + 1))):
+                print(f"Excluding run {run_id} from the review limit due to API quota exhaustion.")
                 continue
-            origin = controller.get(f"actions/runs/{run['id']}")
-            if (origin["event"] == "workflow_dispatch"
-                    and origin["path"].split("@")[0] == ".github/workflows/pr-steward.yml"):
-                used.add(run["id"])
-                if len(used) >= limit:
-                    print(f"PR #{number} reached its {limit}-round contributor review limit. Skipping Codex.")
-                    return None
-        if len(artifacts) < 100:
-            break
-        page += 1
-    print(f"PR #{number} contributor review round {len(used) + 1} of {limit}.")
+        used += 1
+        if used >= limit:
+            print(f"PR #{number} reached its {limit}-round contributor review limit. Skipping Codex.")
+            return None
+    print(f"PR #{number} contributor review round {used + 1} of {limit}.")
     return name
 
 

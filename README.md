@@ -52,13 +52,21 @@ defaults. Contributor settings are independent and apply to every enabled projec
 
 Steward checks the round limit inside the per-PR queue. After fetching the snapshots,
 it records a small Actions artifact containing only the head SHA before starting Codex.
-Each automatic dispatch that gets this far counts once, even if the model fails or
-the discussion changes before publication. An automatic retry is a new dispatch.
+Each automatic dispatch that gets this far normally counts once, even if the model
+fails or the discussion changes before publication. An automatic retry is a new dispatch.
 Waiting for checks and reusing a verified clean result cost no rounds. An invalid
 limit skips new assessments and logs a warning.
 
-The count starts when this version is deployed and spans new commits and controller
-updates. Only retained round artifacts count (up to 90 days). Deleting a run or its
+If Codex ends with a verified API quota error, the workflow stays failed in Actions
+and Steward skips automatic retries for both owner and contributor PRs. A matching
+quota artifact exempts that contributor run from the round limit. For older failures
+and manual reruns, Steward checks the failed Codex step logs. Every attempt in the
+run must show quota exhaustion to qualify. Other errors, including rate limits and
+unverified failures, keep the normal retry and counting rules. After restoring API
+credits, trigger a recheck or wait for the next eligible event.
+
+The count spans new commits and controller updates.
+Only retained round artifacts count (up to 90 days). Deleting a run or its
 artifact can free a round. Manually rerunning a job in the same run can incur additional
 charges. At the limit Steward skips Codex without posting a review. Raise the limit
 to allow another assessment on the next eligible event. Owner PRs have no such limit.

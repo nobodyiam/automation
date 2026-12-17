@@ -32,7 +32,7 @@ from events import AUTHOR, BASE, CONTROLLER, FORK, PROJECT_DIR, destination, ide
 from github_io import GitHub, InvalidReplacement, UnpublishableEdit, fetch_evidence, push_fork, verify_fork_key
 from project import dispatch_input, write_prompt
 from review import (
-    RECHECK_BUFFER_SECONDS, RECHECK_DELAY_SECONDS, awaiting_decision, ci_evidence, conversation,
+    RECHECK_BUFFER_SECONDS, RECHECK_DELAY_SECONDS, assessment_out_of_quota, awaiting_decision, ci_evidence, conversation,
     decision_tag, defer_remaining_seconds, discussion_digest, existing_clean_review,
     external_review_completed, has_verified_artifact, inline_digest, marker, ready_checks,
     ready_receipt, review_in_progress, review_state, safe_text, thread_fix_tag, trusted_reviewer,
@@ -532,6 +532,19 @@ def publish(api, run, final_only, attempt, folder):
         output("skip_receipt", skip_key(expected))
 
 
+def skip_quota_retry():
+    if os.environ.get("FAILURE_STAGE") != "assess":
+        return False
+    controller = GitHub(CONTROLLER, os.environ["CONTROLLER_ACTIONS_TOKEN"])
+    if not assessment_out_of_quota(controller, os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]):
+        return False
+    print("::warning::OpenAI API quota exceeded. Skipping automatic retry.")
+    if os.environ.get("VERIFIED_HEAD"):
+        (Path(os.environ["RUNNER_TEMP"]) / "quota-head.txt").write_text(os.environ["VERIFIED_HEAD"] + "\n")
+        output("quota_exceeded", "true")
+    return True
+
+
 def recover(api, run, final_only, attempt):
     current = current_event(api, run)
     if not current:
@@ -554,6 +567,8 @@ def recover(api, run, final_only, attempt):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] in {"recover", "retry-contributor"} and skip_quota_retry():
+        sys.exit(0)
     if sys.argv[1] == "run-recheck":
         run_recheck()
         sys.exit(0)

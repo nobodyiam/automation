@@ -357,10 +357,21 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           overwrite: true
-      - if: >-
+      - id: retry
+        if: >-
           !cancelled() && steps.upstream.outcome == 'success' &&
           (failure() || needs.prepare.result == 'failure' || needs.assess.result == 'failure')
         env:
           GH_TOKEN: ${{ steps.upstream.outputs.token }}
           CONTROLLER_ACTIONS_TOKEN: ${{ github.token }}
+          FAILURE_STAGE: ${{ needs.prepare.result == 'failure' && 'prepare' || needs.assess.result == 'failure' && 'assess' || 'publish' }}
         run: python3 automations/pr-steward/steward.py retry-contributor
+      - name: Exclude this contributor round after a quota rejection
+        if: "!cancelled() && steps.retry.outputs.quota_exceeded == 'true'"
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ needs.prepare.outputs.round_receipt }}-quota
+          path: ${{ runner.temp }}/quota-head.txt
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true

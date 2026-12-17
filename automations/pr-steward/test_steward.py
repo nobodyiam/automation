@@ -20,6 +20,7 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+import runpy
 import shlex
 import shutil
 import subprocess
@@ -137,6 +138,18 @@ class Projects(unittest.TestCase):
                                          ("effort", "REASONING_EFFORT", "medium")):
             self.assertIn(f"{field}: ${{{{ inputs.review_head && (vars.PR_STEWARD_CONTRIBUTOR_{variable}"
                           f" || '{default}') || vars.PR_STEWARD_{variable} }}}}", codex)
+
+    def test_quota_receipt_is_only_uploaded_by_contributor_recovery(self):
+        workflow = project.PROJECTS.parent / ".github" / "workflows" / "pr-steward-handle.yml"
+        before, worker = workflow.read_text().split("\n  publish-contributor:\n")
+        for section in (before, worker):
+            self.assertIn("needs.assess.result == 'failure' && 'assess'", section)
+        self.assertNotIn("quota-head.txt", before)
+        retry, receipt = worker.split("steward.py retry-contributor")
+        self.assertIn("id: retry", retry)
+        self.assertIn("steps.retry.outputs.quota_exceeded == 'true'", receipt)
+        self.assertIn("name: ${{ needs.prepare.outputs.round_receipt }}-quota", receipt)
+        self.assertIn("path: ${{ runner.temp }}/quota-head.txt", receipt)
 
     def test_profile_keys_are_explicitly_passed_to_the_reusable_workflow(self):
         workflows = project.PROJECTS.parent / ".github" / "workflows"
@@ -847,6 +860,86 @@ class Handling(unittest.TestCase):
             self.assertFalse(review.ready_checks(self.api, ticket, state))
 
 
+class QuotaFailures(unittest.TestCase):
+    error = b"\x1b[1m\x1b[31mERROR:\x1b[0m\x1b[0m Quota exceeded. Check your plan and billing details."
+
+    def setUp(self):
+        self.controller = Mock()
+        self.step = {"name": "Assess the current diff and feedback", "conclusion": "failure"}
+        self.job = {"id": 12, "name": "PR #7 · contributor review / assess", "conclusion": "failure",
+                    "steps": [self.step]}
+        self.controller.get.return_value = {"jobs": [self.job]}
+        self.controller.job_log.return_value = self.log(self.error, self.error)
+
+    @staticmethod
+    def log(*lines):
+        timestamp = b"2026-12-17T15:29:34.7792226Z "
+        return b"\n".join(timestamp + line for line in (
+            b"##[endgroup]", b"::stop-commands::***", *lines, b"", b"::***::",
+            b"Error: /usr/bin/sudo exited with code 1", b"##[error]Process completed with exit code 1."))
+
+    def test_both_recovery_commands_stop_before_loading_the_upstream_event(self):
+        for command, head in (("retry-contributor", HEAD), ("recover", "")):
+            with self.subTest(command=command), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "output"
+                env = {"RUNNER_TEMP": tmp, "GITHUB_OUTPUT": str(output), "VERIFIED_HEAD": head,
+                       "CONTROLLER_ACTIONS_TOKEN": "controller", "FAILURE_STAGE": "assess",
+                       "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2"}
+                with patch.dict(os.environ, env), patch("sys.argv", ["steward.py", command]), \
+                        patch("github_io.GitHub", return_value=self.controller) as client, \
+                        self.assertRaises(SystemExit) as result:
+                    runpy.run_module("steward", run_name="__main__")
+                self.assertEqual(0, result.exception.code)
+                client.assert_called_once_with(CONTROLLER, "controller")
+                self.controller.get.assert_called_with("actions/runs/123/attempts/2/jobs?per_page=100")
+                self.controller.job_log.assert_called_with(12)
+                self.controller.post.assert_not_called()
+                if head:
+                    self.assertEqual("quota_exceeded=true\n", output.read_text())
+                    self.assertEqual(head + "\n", (Path(tmp) / "quota-head.txt").read_text())
+                else:
+                    self.assertFalse(output.exists())
+
+    def test_throttling_and_quoted_errors_cannot_exempt_a_failed_review(self):
+        for log in (self.log(b"ERROR: Rate limit reached. 429 Too Many Requests"),
+                    self.log(self.error, b"::***::", b"ERROR: Connection failed"),
+                    self.log(b"echo ERROR: Quota exceeded. Check your plan and billing details."),
+                    self.log(b"ERROR: network") + b"\n" + self.error,
+                    self.error):
+            self.controller.job_log.return_value = log
+            self.assertFalse(review.assessment_out_of_quota(self.controller, 123, 2))
+
+    def test_only_failed_codex_steps_are_inspected(self):
+        with patch.dict(self.step, conclusion="success"):
+            self.assertFalse(review.assessment_out_of_quota(self.controller, 123, 2))
+        with patch.dict(self.job, name="PR #7 · contributor review / prepare"):
+            self.assertFalse(review.assessment_out_of_quota(self.controller, 123, 2))
+        self.controller.job_log.assert_not_called()
+        with patch.dict(os.environ, FAILURE_STAGE="publish"), patch.object(steward, "GitHub") as client:
+            self.assertFalse(steward.skip_quota_retry())
+            client.assert_not_called()
+
+    @patch("review.time.sleep")
+    def test_delayed_and_unavailable_job_logs(self, sleep):
+        missing = subprocess.CalledProcessError(1, "gh")
+        self.controller.job_log.side_effect = [missing, self.log(self.error)]
+        self.assertTrue(review.assessment_out_of_quota(self.controller, 123, 2))
+        sleep.assert_called_once()
+        self.controller.job_log.side_effect = missing
+        self.assertFalse(review.assessment_out_of_quota(self.controller, 123, 2))
+
+    @patch("github_io.subprocess.run")
+    def test_job_log_uses_controller_token_and_never_prints_ansi_output(self, run):
+        log = self.log(self.error)
+        run.side_effect = [subprocess.CalledProcessError(1, "gh", stderr=b"unknown flag: --allow-escape-sequences"),
+                           subprocess.CompletedProcess("gh", 0, stdout=log)]
+        self.assertEqual(log, review.GitHub(CONTROLLER, "controller").job_log(12))
+        for call in run.call_args_list:
+            self.assertEqual(f"repos/{CONTROLLER}/actions/jobs/12/logs", call.args[0][-1])
+            self.assertEqual("controller", call.kwargs["env"]["GH_TOKEN"])
+            self.assertTrue(call.kwargs["capture_output"])
+
+
 class ContributorRounds(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()
@@ -858,8 +951,9 @@ class ContributorRounds(unittest.TestCase):
         self.name = contributor.round_receipt_key(7)
         self.client = self.stack.enter_context(patch.object(contributor, "GitHub"))
         self.artifacts = []
+        self.quota_artifacts = []
         self.origin = {"path": ".github/workflows/pr-steward.yml", "event": "workflow_dispatch",
-                       "conclusion": "failure"}
+                       "conclusion": "failure", "run_attempt": 1}
         self.client.return_value.get.side_effect = self.lookup
 
     def artifact(self, run_id, **changes):
@@ -867,11 +961,17 @@ class ContributorRounds(unittest.TestCase):
         return {"expired": False, "name": self.name, "workflow_run": {**run, **changes}}
 
     def lookup(self, path):
+        if "/attempts/" in path:
+            return {"jobs": []}
         if path.startswith("actions/runs/"):
             return self.origin
-        self.assertTrue(path.startswith(f"actions/artifacts?name={self.name}&per_page=100&page="))
+        if path.startswith(f"actions/artifacts?name={self.name}-quota&per_page=100&page="):
+            artifacts = self.quota_artifacts
+        else:
+            self.assertTrue(path.startswith(f"actions/artifacts?name={self.name}&per_page=100&page="))
+            artifacts = self.artifacts
         start = (int(path.split("=")[-1]) - 1) * 100
-        return {"artifacts": self.artifacts[start:start + 100]}
+        return {"artifacts": artifacts[start:start + 100]}
 
     def outputs(self, mode):
         with patch.object(contributor, "prepare", return_value=mode), patch.object(steward, "output") as emit:
@@ -916,6 +1016,33 @@ class ContributorRounds(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "lookup failed"):
                 steward.prepare_contributor(None, 7, HEAD, None, on_defer=None)
         emit.assert_not_called()
+
+    def test_quota_receipt_exempts_only_the_same_failed_dispatch(self):
+        self.artifacts = [self.artifact(1)]
+        receipt = dict(self.artifact(1), name=self.name + "-quota")
+        self.quota_artifacts = [receipt]
+        with patch.dict(os.environ, PR_STEWARD_CONTRIBUTOR_MAX_ROUNDS="1"):
+            with patch.object(contributor, "assessment_out_of_quota") as inspect:
+                self.assertEqual(self.name, contributor.next_round(7))
+                inspect.assert_not_called()
+            with patch.dict(self.origin, conclusion="success"):
+                self.assertIsNone(contributor.next_round(7))
+            for other in (dict(receipt, expired=True), dict(self.artifact(2), name=self.name + "-quota"),
+                          dict(self.artifact(1, head_repository_id=99), name=self.name + "-quota")):
+                self.quota_artifacts = [other]
+                self.assertIsNone(contributor.next_round(7))
+
+    def test_older_quota_failures_are_exempt_but_a_paid_manual_attempt_still_counts(self):
+        self.artifacts = [self.artifact(1)]
+        with patch.dict(os.environ, PR_STEWARD_CONTRIBUTOR_MAX_ROUNDS="1"), \
+                patch.object(contributor, "assessment_out_of_quota", return_value=True) as inspect:
+            self.assertEqual(self.name, contributor.next_round(7))
+            inspect.assert_called_once_with(self.client.return_value, 1, 1)
+            self.origin["run_attempt"] = 2
+            self.quota_artifacts = [dict(self.artifact(1), name=self.name + "-quota")]
+            inspect.side_effect = [True, False]
+            self.assertIsNone(contributor.next_round(7))
+            inspect.assert_called_with(self.client.return_value, 1, 2)
 
 
 class ContributorReview(unittest.TestCase):

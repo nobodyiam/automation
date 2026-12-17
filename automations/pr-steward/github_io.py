@@ -32,24 +32,38 @@ class GitHub:
         self.repo = repo
         self.prefix = f"repos/{repo}/"
 
+    def _api(self, args, data=None):
+        return subprocess.run(
+            ["gh", "api", "--hostname", "github.com", *args],
+            input=None if data is None else json.dumps(data).encode(),
+            check=True, capture_output=True, timeout=90,
+            env={**os.environ, "GH_TOKEN": self.token} if self.token else None,
+        ).stdout
+
     def request(self, path, method="GET", data=None, pages=False):
-        args = ["gh", "api", "--hostname", "github.com", "--method", method]
+        args = ["--method", method]
         if pages:
             args += ["--paginate", "--slurp"]
         if data is not None:
             args += ["--input", "-"]
-        result = subprocess.run(
-            args + [path], input=None if data is None else json.dumps(data).encode(),
-            check=True, capture_output=True, timeout=90,
-            env={**os.environ, "GH_TOKEN": self.token} if self.token else None,
-        )
-        value = json.loads(result.stdout) if result.stdout else None
+        raw = self._api(args + [path], data)
+        value = json.loads(raw) if raw else None
         if pages:
             return [item for page in value for item in page]
         return value
 
     def get(self, path):
         return self.request(self.prefix + path)
+
+    def job_log(self, job_id):
+        # Job logs contain ANSI color codes. Capture the bytes and never replay them.
+        path = self.prefix + f"actions/jobs/{job_id}/logs"
+        try:
+            return self._api(["--allow-escape-sequences", path])
+        except subprocess.CalledProcessError as error:
+            if b"unknown flag: --allow-escape-sequences" not in (error.stderr or b""):
+                raise
+            return self._api([path])
 
     def list(self, path):
         return self.request(self.prefix + path, pages=True)

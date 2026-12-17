@@ -22,6 +22,7 @@ import json
 import os
 import re
 import subprocess
+import time
 
 from events import AUTHOR, BOTS, CONTROLLER, POLICY, TERMINAL_FAILURE, our_comment
 from github_io import GitHub, query_string
@@ -318,6 +319,35 @@ def verified_artifact_created_at(name, *, client_cls=GitHub):
 
 def has_verified_artifact(name, *, client_cls=GitHub):
     return verified_artifact_created_at(name, client_cls=client_cls) is not None
+
+
+def assessment_out_of_quota(controller, run_id, attempt):
+    """Only exempt a failed Codex step with an explicit terminal quota error."""
+    # A finished job's log can take a moment to become available to the publisher.
+    for probe in range(2):
+        try:
+            jobs = controller.get(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")["jobs"]
+            failed = [job for job in jobs if job["name"].endswith(" / assess")
+                      and job["conclusion"] == "failure" and any(
+                          step["name"] == "Assess the current diff and feedback" and step["conclusion"] == "failure"
+                          for step in job["steps"])]
+            if len(failed) != 1:
+                return False
+            log = controller.job_log(failed[0]["id"])
+            break
+        except (subprocess.SubprocessError, OSError, ValueError, KeyError):
+            if probe:
+                print(f"::warning::Cannot verify the Codex error for run {run_id}. Keeping normal failure handling.")
+                return False
+            time.sleep(2)
+
+    # The pinned action wraps Codex output in a masked stop-commands pair. A
+    # PR or tool can quote the same error earlier in the log, even on its own line.
+    log = re.sub(rb"(?m)^\d{4}-\d\d-\d\dT[\d:.]+Z |\x1b\[[0-9;]*m", b"", log)
+    before, end, _ = log.replace(b"\r\n", b"\n").rpartition(b"\n::***::\n")
+    if not end or b"::stop-commands::***\n" not in before:
+        return False
+    return before.rstrip().endswith(b"\nERROR: Quota exceeded. Check your plan and billing details.")
 
 
 def existing_clean_review(ticket, comments, reviews):
