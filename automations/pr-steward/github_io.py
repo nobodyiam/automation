@@ -16,6 +16,7 @@
 
 """GitHub API and a non-forcing, compare-and-swap push to the original fork branch."""
 
+import io
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,7 @@ import shlex
 import subprocess
 import tempfile
 from urllib.parse import quote
+import zipfile
 
 
 class GitHub:
@@ -64,6 +66,11 @@ class GitHub:
             if b"unknown flag: --allow-escape-sequences" not in (error.stderr or b""):
                 raise
             return self._api([path])
+
+    def artifact_plan(self, artifact_id):
+        data = self._api([self.prefix + f"actions/artifacts/{artifact_id}/zip"])
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            return json.loads(archive.read("plan.json"))
 
     def list(self, path):
         return self.request(self.prefix + path, pages=True)

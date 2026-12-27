@@ -17,6 +17,7 @@
 """Exercise event routing, review outcomes and Git publication without contacting GitHub."""
 
 from contextlib import ExitStack
+import io
 import json
 import os
 from pathlib import Path
@@ -26,12 +27,14 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import Mock, patch
 
 with patch.dict(os.environ, {"GITHUB_REPOSITORY": "contributor/automation", "SOURCE_REPOSITORY": "apolloconfig/apollo"}):
     import events
 from events import AUTHOR, BASE, CONTROLLER, FORK
 from github_io import InvalidReplacement, UnpublishableEdit, edit_files, fetch_evidence, push_fork, verify_fork_key
+import advisory
 import contributor
 import project
 import review
@@ -89,7 +92,7 @@ class GitHubFixture:
 
     def get(self, path):
         values = {"branches/master": self.branch,
-                  f"compare/{BASE_SHA}...{HEAD}?per_page=1": {"merge_base_commit": {"sha": BASE_SHA}},
+                  f"compare/{BASE_SHA}...{self.pr['head']['sha']}?per_page=1": {"merge_base_commit": {"sha": BASE_SHA}},
                   f"commits/{self.pr['head']['sha']}/check-runs?per_page=100": {"check_runs": self.check_runs},
                   "actions/workflows/pr-event-signal.yml": {"id": 123},
                   "actions/workflows/build.yml": {"id": 42}, "pulls/7": self.pr,
@@ -1045,6 +1048,10 @@ class ContributorRounds(unittest.TestCase):
             inspect.assert_called_with(self.client.return_value, 1, 2)
 
 
+def new_finding(path, line, side, text, *, severity="P2", status="blocking"):
+    return {"path": path, "line": line, "side": side, "text": text, "severity": severity, "status": status}
+
+
 class ContributorReview(unittest.TestCase):
     def setUp(self):
         self.api = GitHubFixture()
@@ -1063,8 +1070,9 @@ class ContributorReview(unittest.TestCase):
     def prepare(self):
         self.assertTrue(contributor.prepare(self.api, 7, HEAD, self.folder))
 
-    def publish(self, verdict, text="", findings=()):
-        steward.save(self.folder / "plan.json", {"verdict": verdict, "text": text, "findings": findings})
+    def publish(self, verdict, text="", findings=(), previous=()):
+        steward.save(self.folder / "plan.json", {"verdict": verdict, "text": text,
+                                                "findings": findings, "previous": previous})
         return contributor.publish(self.api, 7, HEAD, self.folder)
 
     def test_both_fork_and_same_repo_heads_select_only_review(self):
@@ -1094,15 +1102,18 @@ class ContributorReview(unittest.TestCase):
             {"filename": "docs/new.md", "patch": "@@ -0,0 +1 @@\n+added"},
         ]
         findings = [
-            {"path": "docs/guide.md", "line": 3, "side": "RIGHT", "text": "Fix the new default."},
-            {"path": "docs/guide.md", "line": 3, "side": "LEFT", "text": "Retain the old alias."},
-            {"path": "docs/new.md", "line": 1, "side": "RIGHT", "text": "Document the new option."},
+            new_finding("docs/guide.md", 3, "RIGHT", "Fix the new default."),
+            new_finding("docs/guide.md", 3, "LEFT", "Retain the old alias."),
+            new_finding("docs/new.md", 1, "RIGHT", "Document the new option."),
         ]
         self.assertTrue(self.publish("findings", "The migration guide needs updates.", findings))
         endpoint, payload = self.api.writes.pop()
         self.assertEqual(("pulls/7/reviews", "COMMENT", HEAD), (endpoint, payload["event"], payload["commit_id"]))
-        self.assertTrue(payload["body"].startswith("The migration guide needs updates."))
-        self.assertEqual([{"path": f["path"], "line": f["line"], "side": f["side"], "body": f["text"]}
+        self.assertIn("The migration guide needs updates.", payload["body"])
+        self.assertIn("Review summary — Changes recommended", payload["body"])
+        self.assertIn("3 blocking · 3 new", payload["body"])
+        self.assertEqual([{"path": f["path"], "line": f["line"], "side": f["side"],
+                           "body": "**P2 · Blocking** " + f["text"]}
                           for f in findings], payload["comments"])
         for finding in findings:
             self.assertNotIn(finding["text"], payload["body"])
@@ -1124,16 +1135,17 @@ class ContributorReview(unittest.TestCase):
             {"filename": "large.txt"},
         ]
         findings = [
-            {"path": path, "line": 79, "side": "RIGHT", "text": "Use UTF-8 here and on line 113."},
-            {"path": path, "line": 113, "side": "RIGHT", "text": "Outside the diff."},
-            {"path": path, "line": 78, "side": "LEFT", "text": "Context on the wrong side."},
-            {"path": "old.java", "line": 79, "side": "RIGHT", "text": "Unverified path."},
-            {"path": "large.txt", "line": 1, "side": "RIGHT", "text": "No patch available."},
+            new_finding(path, 79, "RIGHT", "Use UTF-8 here and on line 113."),
+            new_finding(path, 113, "RIGHT", "Outside the diff."),
+            new_finding(path, 78, "LEFT", "Context on the wrong side."),
+            new_finding("old.java", 79, "RIGHT", "Unverified path."),
+            new_finding("large.txt", 1, "RIGHT", "No patch available."),
         ]
         self.publish("findings", "Check the encoding across modules.", findings)
         self.assertEqual(1, len(self.api.writes))
         payload = self.api.writes[0][1]
-        self.assertEqual([{"path": path, "line": 79, "side": "RIGHT", "body": findings[0]["text"]}],
+        self.assertEqual([{"path": path, "line": 79, "side": "RIGHT",
+                           "body": "**P2 · Blocking** " + findings[0]["text"]}],
                          payload["comments"])
         self.assertIn("Check the encoding across modules.", payload["body"])
         self.assertIn("`tests/Export.java:113` Outside the diff.", payload["body"])
@@ -1144,11 +1156,11 @@ class ContributorReview(unittest.TestCase):
         patch_text = ("@@ -7,4 +7,3 @@\n context\n-deleted\n-old\n\\ No newline at end of file\n"
                       "+new\n tail\n@@ -40 +39,0 @@\n-last\n\\ No newline at end of file")
         self.assertEqual([("RIGHT", 7), ("LEFT", 8), ("LEFT", 9), ("RIGHT", 8), ("RIGHT", 9),
-                          ("LEFT", 40)], list(contributor.diff_lines(patch_text)))
+                          ("LEFT", 40)], list(advisory.diff_lines(patch_text)))
 
     def test_invalid_locations_cannot_inject_markdown_into_summary(self):
         self.prepare()
-        finding = {"path": "evil`\n@team\n/merge", "line": 3, "side": "RIGHT", "text": "Check @name."}
+        finding = new_finding("evil`\n@team\n/merge", 3, "RIGHT", "Check @name.")
         self.publish("findings", "General concern.", [finding])
         payload = self.api.writes[0][1]
         self.assertNotIn("comments", payload)
@@ -1158,40 +1170,48 @@ class ContributorReview(unittest.TestCase):
     def test_inline_only_review_has_safe_text_and_a_receipt(self):
         self.prepare()
         self.api.files = [{"filename": "file", "patch": "@@ -0,0 +1 @@\n+added"}]
-        finding = {"path": "file", "line": 1, "side": "RIGHT", "text": "Check @name."}
+        finding = new_finding("file", 1, "RIGHT", "Check @name.")
         self.publish("findings", findings=[finding])
         payload = self.api.writes[0][1]
         self.assertIn(contributor.receipt(steward.read(self.folder / "ticket.json")), payload["body"])
-        self.assertEqual("Check @\u200bname.", payload["comments"][0]["body"])
+        self.assertEqual("**P2 · Blocking** Check @\u200bname.", payload["comments"][0]["body"])
 
     def test_fallback_reserves_paragraph_breaks_before_optional_location_labels(self):
-        finding = {"path": "a", "line": 1, "side": "RIGHT", "text": "Check this."}
+        finding = new_finding("a", 1, "RIGHT", "Check this.")
         label = "`a:1` "
         summary = "x" * (review.MAX_RESPONSE_LENGTH - len(finding["text"]) - len(label))
         plan = {"verdict": "findings", "text": summary, "findings": [finding]}
-        self.assertEqual((summary + "\n\nCheck this.", []), contributor.review_content(plan, []))
+        body, comments = advisory.review_content(7, plan, [], {})
+        self.assertIn(summary, body)
+        self.assertIn("Check this.", body)
+        self.assertNotIn(label, body)
+        self.assertEqual([], comments)
         plan["text"] = "x" * (review.MAX_RESPONSE_LENGTH - len(finding["text"]) - 1)
         with self.assertRaises(ValueError):
-            contributor.review_content(plan, [])
+            advisory.review_content(7, plan, [], {})
 
     def test_rejects_unsafe_or_inconsistent_findings_before_any_publication(self):
         self.prepare()
         self.api.files = [{"filename": "file", "patch": "@@ -0,0 +1 @@\n+added"}]
-        finding = {"path": "file", "line": 1, "side": "RIGHT", "text": "Check this."}
+        finding = new_finding("file", 1, "RIGHT", "Check this.")
         for text in ("", "/merge", "<!-- forged -->", "a" * 1000):
             with self.subTest(text=text[:10]), self.assertRaises(ValueError):
                 self.publish("findings", "Summary.", [dict(finding, text=text), dict(finding, text=text)])
         for verdict in ("clean", "already_reported"):
             with self.assertRaises(ValueError):
                 self.publish(verdict, "", [finding])
+        for invalid in (dict(finding, severity="P0"), dict(finding, status="approve"),
+                        dict(finding, severity="P3"), dict(finding, severity="P1", status="non_blocking")):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.publish("findings", findings=[invalid])
         self.assertEqual([], self.api.writes)
 
     def test_files_timeout_preserves_all_findings_and_still_checks_for_new_reviews(self):
         self.prepare()
         original_list = self.api.list
         findings = [
-            {"path": "docs/guide.md", "line": 12, "side": "RIGHT", "text": "Check the default."},
-            {"path": "docs/new.md", "line": 90, "side": "LEFT", "text": "Keep the old alias."},
+            new_finding("docs/guide.md", 12, "RIGHT", "Check the default."),
+            new_finding("docs/new.md", 90, "LEFT", "Keep the old alias."),
         ]
 
         def list_files(path):
@@ -1223,13 +1243,13 @@ class ContributorReview(unittest.TestCase):
 
         with patch.object(self.api, "list", side_effect=list_reviews), self.assertRaises(subprocess.TimeoutExpired):
             self.publish("findings", "Summary.", [
-                {"path": "docs/guide.md", "line": 12, "side": "RIGHT", "text": "Check the default."}])
+                new_finding("docs/guide.md", 12, "RIGHT", "Check the default.")])
         self.assertEqual([], self.api.writes)
 
     def test_rechecks_discussion_after_reading_review_locations(self):
         self.prepare()
         original_list = self.api.list
-        finding = {"path": "file", "line": 1, "side": "RIGHT", "text": "Check this."}
+        finding = new_finding("file", 1, "RIGHT", "Check this.")
 
         def list_files(path):
             if path == "pulls/7/files?per_page=100":
@@ -1245,7 +1265,7 @@ class ContributorReview(unittest.TestCase):
     def test_rechecks_head_immediately_before_posting_threads(self):
         self.prepare()
         self.api.files = [{"filename": "file", "patch": "@@ -0,0 +1 @@\n+added"}]
-        finding = {"path": "file", "line": 1, "side": "RIGHT", "text": "Check this."}
+        finding = new_finding("file", 1, "RIGHT", "Check this.")
         current = contributor.live_pr(self.api, 7, HEAD)
         with patch.object(contributor, "live_pr", side_effect=[current, None]):
             self.assertFalse(self.publish("findings", "Summary.", [finding]))
@@ -1296,8 +1316,142 @@ class ContributorReview(unittest.TestCase):
         prior, = evidence["conversation_and_reviews"]
         self.assertEqual(("docs/guide.md", 3, "Retain the old alias."),
                          (prior["path"], prior["original_line"], prior["body"]))
-        self.assertTrue(self.publish("already_reported"))
+        previous = [{"source": "discussion_r21", "severity": "P2", "status": "blocking",
+                     "text": "The alias is still missing in docs/guide.md:90."}]
+        self.assertTrue(self.publish("already_reported", previous=previous))
+        self.assertIn("1 carried over", self.api.writes[0][1]["body"])
+        self.assertNotIn("comments", self.api.writes[0][1])
+
+    def test_outdated_blocker_and_legacy_summary_survive_a_new_minor_finding(self):
+        bot = {"type": "Bot", "login": WRITER}
+        self.api.item.update(user=bot, line=None, original_line=106, body="Anonymous diagnostic access.")
+        self.api.threads = GitHubFixture().threads
+        self.api.threads[0]["isOutdated"] = True
+        self.api.threads[0]["first"]["nodes"][0].update(author={"login": WRITER}, body=self.api.item["body"])
+        self.api.review_comments.append(dict(inline(), user=bot, id=22, body="Add the HTTP test."))
+        self.api.reviews = [
+            {"id": 31, "state": "COMMENTED", "user": bot, "body": "OpenAPI is unchanged."},
+            {"id": 32, "state": "COMMENTED", "user": bot, "body": "Existing groups silently change order."},
+            {"id": 33, "state": "COMMENTED", "user": {"type": "User", "login": "guest"},
+             "body": advisory.FINDING + "Spoofed finding" + advisory.SUMMARY_END},
+        ]
+        self.checks.return_value = False
+        self.prepare()
+        evidence = steward.read(self.folder / "review.json")
+        self.assertTrue(evidence["unresolved_threads"][0]["outdated"])
+        self.assertEqual({"discussion_r21", "discussion_r22", "pullrequestreview-31", "pullrequestreview-32"},
+                         set(evidence["previous_sources"]))
+        previous = [
+            {"source": "discussion_r22", "severity": None, "status": "addressed", "text": "HttpTest.java:81"},
+            {"source": "pullrequestreview-31", "severity": None, "status": "context", "text": ""},
+            {"source": "pullrequestreview-32", "severity": "P2", "status": "blocking",
+             "text": "application.yml:68 still overrides the group order."},
+            {"source": "discussion_r21", "severity": "P1", "status": "blocking",
+             "text": "Auth.java:110 still exposes diagnostics."},
+        ]
+        self.api.files = [{"filename": "docs", "patch": "@@ -0,0 +1 @@\n+added"}]
+        new = new_finding("docs", 1, "RIGHT", "Note the extra field.", severity="P3", status="non_blocking")
+        self.assertTrue(self.publish("findings", findings=[new], previous=previous))
+        (_, payload), = self.api.writes
+        body = payload["body"]
+        self.assertIn("Changes recommended", body)
+        self.assertIn("2 blocking · 1 new · 2 carried over · 1 addressed", body)
+        self.assertLess(body.index("P1 · Blocking"), body.index("P2 · Blocking"))
+        self.assertIn(f"https://github.com/{BASE}/pull/7#discussion_r21", body)
+        self.assertIn("#pullrequestreview-32", body)
+        self.assertNotIn("#pullrequestreview-31", body)
+        self.assertIn("HttpTest.java:81", body)
+        self.assertEqual("COMMENT", payload["event"])
+        self.assertEqual(["**P3 · Non-blocking** Note the extra field."], [c["body"] for c in payload["comments"]])
+
+    def test_summary_findings_survive_repeated_rounds_without_counting_recaps(self):
+        self.prepare()
+        findings = [new_finding("", 0, "RIGHT", "Keep both modules compatible."),
+                    new_finding("file", 2, "LEFT", "Restore the alias.", status="needs_judgment")]
+        self.publish("findings", "Static review.", findings)
+        first = self.api.writes.pop()[1]
+        self.assertNotIn("comments", first)
+        self.assertIn("Changes recommended", first["body"])
+        self.assertIn("**P2 · Needs judgment**", first["body"])
+        bot = {"type": "Bot", "login": WRITER}
+        # A long recap can put the actual findings beyond the conversation preview.
+        self.api.reviews.append({"id": 40, "user": bot, "state": "COMMENTED", "body": "x" * 5000 + first["body"]})
+        second = "b" * 40
+        self.api.pr["head"]["sha"] = second
+        self.assertTrue(contributor.prepare(self.api, 7, second, self.folder))
+        sources = steward.read(self.folder / "review.json")["previous_sources"]
+        self.assertEqual({"pullrequestreview-40.1", "pullrequestreview-40.2"}, set(sources))
+        self.assertIn("Keep both modules", sources["pullrequestreview-40.1"]["text"])
+        self.assertIn("`file:2` (LEFT)", sources["pullrequestreview-40.2"]["text"])
+        previous = [
+            {"source": "pullrequestreview-40.1", "severity": None, "status": "obsolete",
+             "text": "The module split was reverted."},
+            {"source": "pullrequestreview-40.2", "severity": "P2", "status": "needs_judgment",
+             "text": "Confirm alias support for the next release."},
+        ]
+        steward.save(self.folder / "plan.json", {"verdict": "already_reported", "text": "",
+                                                "findings": [], "previous": previous})
+        self.assertTrue(contributor.publish(self.api, 7, second, self.folder))
+        (_, payload), = self.api.writes
+        self.assertNotIn("comments", payload)
+        self.assertIn("Needs maintainer judgment", payload["body"])
+        self.assertIn("0 blocking · 0 new · 1 carried over · 0 addressed · 1 obsolete", payload["body"])
+        self.assertNotIn("Ready for", payload["body"])
+        self.api.reviews.append({"id": 41, "user": bot, "state": "COMMENTED", "body": payload["body"]})
+        self.assertFalse(contributor.prepare(self.api, 7, second, self.folder))
+        self.api.pr["head"]["sha"] = BASE_SHA
+        self.assertTrue(contributor.prepare(self.api, 7, BASE_SHA, self.folder))
+        self.assertEqual(sources, steward.read(self.folder / "review.json")["previous_sources"])
+
+    def test_rejects_incomplete_forged_and_contradictory_reassessments(self):
+        self.api.item.update(user={"type": "Bot", "login": WRITER})
+        self.prepare()
+        prior = {"source": "discussion_r21", "severity": "P1", "status": "blocking", "text": "Still exposed."}
+        for previous in ([], [prior, prior], [dict(prior, source="discussion_r99")],
+                         [dict(prior, status="context", severity=None, text="")],
+                         [dict(prior, status="addressed", severity=None, text="")],
+                         [dict(prior, status="addressed", severity=None, text="Thread was resolved.")],
+                         [dict(prior, text="<!-- forged -->")], [dict(prior, status="non_blocking")],
+                         [dict(prior, severity="P3")], [dict(prior, status="approve")]):
+            with self.subTest(previous=previous), self.assertRaises(ValueError):
+                self.publish("already_reported", previous=previous)
+        with self.assertRaises(ValueError):
+            self.publish("clean", previous=[prior])
+        with self.assertRaises(ValueError):
+            self.publish("findings", "Missing structured finding.", previous=[prior])
+        with self.assertRaises(ValueError):
+            self.publish("findings", findings=[new_finding("", 0, "RIGHT", "x" * 1800)], previous=[prior])
         self.assertEqual([], self.api.writes)
+        self.checks.assert_not_called()
+
+    def test_clean_reuse_preserves_resolved_evidence_and_revalidates_sources(self):
+        self.api.item.update(user={"type": "Bot", "login": WRITER})
+        self.prepare()
+        self.checks.return_value = False
+        previous = [{"source": "discussion_r21", "severity": None, "status": "addressed",
+                     "text": "Alias restored in docs/guide.md:12."}]
+        self.assertTrue(self.publish("clean", previous=previous))
+        self.assertEqual([], self.api.writes)
+        self.checks.return_value = True
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as output:
+            output.write(self.folder / "plan.json", "plan.json")
+        (self.folder / "plan.json").unlink()
+        with patch.dict(os.environ, {"RECEIPT_READ_TOKEN": "read"}), \
+             patch.object(contributor, "has_receipt", side_effect=[True, False]), \
+             patch.object(contributor, "verified_artifact", return_value={"id": 13}), \
+             patch.object(contributor.GitHub, "_api", return_value=archive.getvalue()) as download:
+            self.assertEqual("publish", contributor.prepare(self.api, 7, HEAD, self.folder))
+            download.assert_called_once_with([f"repos/{CONTROLLER}/actions/artifacts/13/zip"])
+        self.assertTrue(contributor.publish(self.api, 7, HEAD, self.folder))
+        (_, payload), = self.api.writes
+        self.assertIn("Ready for a maintainer", payload["body"])
+        self.assertIn("No blocking findings", payload["body"])
+        self.assertIn("1 addressed", payload["body"])
+        self.assertIn("Alias restored", payload["body"])
+        self.api.item["body"] = "Updated after preparation."
+        self.assertFalse(contributor.publish(self.api, 7, HEAD, self.folder))
+        self.assertEqual(1, len(self.api.writes))
 
     def test_clean_waits_for_current_checks_threads_and_posts_fixed_handoff(self):
         self.checks.return_value = False
@@ -1341,8 +1495,11 @@ class ContributorReview(unittest.TestCase):
             {"id": 52, "user": {"type": "Bot", "login": "coderabbitai[bot]"},
              "body": "<!-- coderabbit-ai-generated:v1 -->\n<!-- This is an auto-generated comment: summarize by coderabbit.ai -->"},
         ])
-        self.assertTrue(self.publish("findings", "docs/guide.md:3 has a typo."))
+        self.assertTrue(self.publish("findings", findings=[
+            new_finding("docs/guide.md", 3, "RIGHT", "Correct the typo.", severity="P3", status="non_blocking")]))
         self.assertEqual(1, len(self.api.writes))
+        self.assertIn("No blocking findings", self.api.writes[0][1]["body"])
+        self.assertNotIn("Ready for", self.api.writes[0][1]["body"])
         # Standalone bot PR reviews still enter conversation and invalidate a stale plan.
         self.api.writes.clear()
         self.api.reviews.clear()

@@ -10,14 +10,30 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "severity": {"type": "string", "enum": ["P1", "P2", "P3"]},
+          "status": {"type": "string", "enum": ["blocking", "non_blocking", "needs_judgment"]},
           "path": {"type": "string"},
           "line": {"type": "integer"},
           "side": {"type": "string", "enum": ["RIGHT", "LEFT"]},
           "text": {"type": "string"}
         },
-        "required": ["path", "line", "side", "text"]
+        "required": ["severity", "status", "path", "line", "side", "text"]
+      }
+    },
+    "previous": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "source": {"type": "string"},
+          "status": {"type": "string", "enum": ["blocking", "non_blocking", "needs_judgment", "addressed", "obsolete", "context"]},
+          "severity": {"type": ["string", "null"], "enum": ["P1", "P2", "P3", null]},
+          "text": {"type": "string"}
+        },
+        "required": ["source", "status", "severity", "text"]
       }
     }
   },
-  "required": ["verdict", "text", "findings"]
+  "required": ["verdict", "text", "findings", "previous"]
 }

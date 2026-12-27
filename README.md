@@ -6,17 +6,33 @@ Personal GitHub development workflows and their project configurations.
 
 PR Steward receives review and CI events from registered repositories. It checks the upstream PR, assesses the feedback, and publishes a verified fix to the original feature branch in the contributor's fork. It can also answer a question in its thread, stay silent on obsolete feedback, or ask for a maintainer's decision or final review.
 
-For Apollo server and Java SDK PRs opened by other authors, Steward independently reviews the current diff.
-Steward submits one advisory GitHub review per assessed head with actionable findings.
-It posts line-specific findings as individual threads on the PR diff, including
-deletions and visible context. General findings and any locations that cannot be
-verified against GitHub's diff stay in the review summary. A clean
-assessment can announce **Ready for a maintainer's final review** once required checks
-pass, the PR is mergeable and outstanding review threads are resolved. New commits
-receive a fresh assessment. Duplicate deliveries share a per-PR queue and a bot-authored
-receipt for the head and base branch. Contributor reviews have their own schema and
-publisher. The publisher's upstream token can post PR reviews and read checks. Only
-the owner's fix publisher uses a fork deploy key during PR processing.
+For Apollo server and Java SDK PRs opened by other authors, Steward independently
+reviews each new head. It submits at most one advisory GitHub `COMMENT` review
+per head and base branch. A human retains approval and merge authority.
+
+Each review summarizes new, outstanding, addressed and obsolete findings. Steward
+rechecks its earlier findings against the current code, including outdated or
+resolved threads and issues originally reported in the review body. The summary
+links back to those findings. Only new issues get inline comments, including on
+deletions and visible context. General findings and unverified diff locations stay
+in the summary. When only other reviewers' findings remain, Steward stays silent.
+
+The publisher labels active findings P1 (critical regressions or security risks),
+P2 (significant correctness risks) or P3 (minor improvements) and shows whether
+each blocks merge. It computes one recommendation across all active findings.
+
+| Recommendation | Meaning |
+| --- | --- |
+| **Changes recommended** | At least one new or previous finding blocks merge. |
+| **Needs maintainer judgment** | No confirmed blocker remains, but a decision is needed. |
+| **No blocking findings** | Only non-blocking suggestions remain, or the review is clean. |
+
+Only a clean assessment can announce **Ready for a maintainer's final review**
+once required checks pass, the PR is mergeable and outstanding review threads are
+resolved. Duplicate deliveries share a per-PR queue and a bot-authored receipt.
+Contributor reviews have their own schema and publisher. The publisher's upstream
+token can post PR reviews and read checks. Only the owner's fix publisher uses a
+fork deploy key during PR processing.
 
 The workflow runs on the default branch of this automation repository. Upstream PRs, the contributor's feature branches, and the controller can all have different default branches.
 
@@ -54,8 +70,11 @@ Steward checks the round limit inside the per-PR queue. After fetching the snaps
 it records a small Actions artifact containing only the head SHA before starting Codex.
 Each automatic dispatch that gets this far normally counts once, even if the model
 fails or the discussion changes before publication. An automatic retry is a new dispatch.
-Waiting for checks and reusing a verified clean result cost no rounds. An invalid
-limit skips new assessments and logs a warning.
+Waiting for checks and reusing a verified clean result cost no rounds. The seven-day
+clean receipt retains the assessment so a delayed ready notice can include the
+original evidence for addressed findings. Steward rechecks the head, base,
+discussion and linked issues before reusing it. An invalid limit skips new
+assessments and logs a warning.
 
 If Codex ends with a verified API quota error, the workflow stays failed in Actions
 and Steward skips automatic retries for both owner and contributor PRs. A matching

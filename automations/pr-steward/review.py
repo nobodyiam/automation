@@ -287,7 +287,7 @@ def external_review_in_progress(api, head, comments, *, first_seen=None, now=Non
     return False
 
 
-def verified_artifact_created_at(name, *, client_cls=GitHub):
+def verified_artifact(name, *, client_cls=GitHub):
     token = os.environ.get("RECEIPT_READ_TOKEN") or os.environ.get("CONTROLLER_ACTIONS_TOKEN")
     sha = os.environ.get("GITHUB_SHA")
     branch = os.environ.get("CONTROLLER_DEFAULT_BRANCH")
@@ -311,14 +311,19 @@ def verified_artifact_created_at(name, *, client_cls=GitHub):
             origin = runs[run_id]
             if (origin["event"] == "workflow_dispatch" and origin["conclusion"] == "success"
                     and origin["path"].split("@")[0] == ".github/workflows/pr-steward.yml"):
-                return artifact.get("created_at") or ""
+                return artifact
     except (subprocess.SubprocessError, OSError, ValueError, KeyError):
         print("Receipt unavailable; continuing without cached receipt.")
     return None
 
 
+def verified_artifact_created_at(name, *, client_cls=GitHub):
+    artifact = verified_artifact(name, client_cls=client_cls)
+    return (artifact.get("created_at") or "") if artifact else None
+
+
 def has_verified_artifact(name, *, client_cls=GitHub):
-    return verified_artifact_created_at(name, client_cls=client_cls) is not None
+    return verified_artifact(name, client_cls=client_cls) is not None
 
 
 def assessment_out_of_quota(controller, run_id, attempt):
