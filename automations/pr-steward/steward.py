@@ -107,6 +107,7 @@ def schedule_recheck(ticket, first_seen=None, *, folder=None, recheck=False, now
             "number": str(ticket["number"]),
             "sha": ticket["head"],
             "delay_seconds": str(delay),
+            **({"reassess": "true"} if ticket.get("reassess") else {}),
         },
     })
     if folder is None and "RUNNER_TEMP" in os.environ:
@@ -130,6 +131,8 @@ def run_recheck(*, sleep_fn=time.sleep):
         sleep_fn(delay)
     pointer = {"event": "pull_request", "delivery": str(uuid.uuid4()),
                "number": number, "sha": head, "recheck": True}
+    if os.environ.get("RECHECK_REASSESS") == "true":
+        pointer["reassess"] = True
     dispatch({"webhook": pointer}, False, 0)
 
 
@@ -231,8 +234,8 @@ def already_skipped(ticket):
     return has_verified_artifact(skip_key(ticket), client_cls=GitHub)
 
 
-def prepare_contributor(api, number, head, folder, *, on_defer):
-    mode = contributor.prepare(api, number, head, folder, on_defer=on_defer)
+def prepare_contributor(api, number, head, folder, *, on_defer, reassess=False):
+    mode = contributor.prepare(api, number, head, folder, on_defer=on_defer, reassess=reassess)
     if mode == "assess":
         receipt = contributor.next_round(number)
         if not receipt:
@@ -598,14 +601,17 @@ if __name__ == "__main__":
     if sys.argv[1] in {"prepare-contributor", "publish-contributor", "retry-contributor"}:
         number, head = int(os.environ["VERIFIED_PR"]), os.environ["VERIFIED_HEAD"]
         run, final_only, attempt = load_run(api)
-        is_recheck = bool((run or {}).get("webhook", {}).get("recheck"))
+        webhook = (run or {}).get("webhook", {})
+        reassess = webhook.get("reassess", False)
+        if reassess and (webhook["number"], webhook["sha"]) != (number, head):
+            raise ValueError("Reassessment target changed")
         on_defer = lambda deferred, first_seen: schedule_recheck(
-            deferred, first_seen, folder=folder, recheck=is_recheck,
+            deferred, first_seen, folder=folder, recheck=webhook.get("recheck", False),
         )
         if sys.argv[1] == "prepare-contributor":
-            prepare_contributor(api, number, head, folder, on_defer=on_defer)
+            prepare_contributor(api, number, head, folder, on_defer=on_defer, reassess=reassess)
         elif sys.argv[1] == "retry-contributor" or not contributor.publish(
-            api, number, head, folder, emit=output, on_defer=on_defer,
+            api, number, head, folder, emit=output, on_defer=on_defer, reassess=reassess,
         ):
             if attempt < 1 and contributor.live_pr(api, number, head):
                 dispatch(run, final_only, attempt + 1)

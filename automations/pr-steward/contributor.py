@@ -21,6 +21,25 @@ def receipt(ticket):
     return marker(f"contributor-review-{ticket['base_ref']}-{ticket['head']}")
 
 
+def reassessment_receipt(ticket):
+    return marker(f"contributor-reassessment-{ticket['base_ref']}-{ticket['head']}")
+
+
+def review_due(reviews, ticket):
+    """Check the same publication slot at routing, preparation and publication."""
+    reviewed = was_sent(reviews, receipt(ticket))
+    if ticket.get("reassess"):
+        if not reviewed:
+            print(f"PR #{ticket['number']} has no Steward review at this head to reassess.")
+            return False
+        if not was_sent(reviews, reassessment_receipt(ticket)):
+            return True
+    elif not reviewed:
+        return True
+    print(f"PR #{ticket['number']} already has the requested review at {ticket['head'][:10]}.")
+    return False
+
+
 def round_receipt_key(number):
     # A new commit, deployment or base branch must not reset the PR's allowance.
     key = hashlib.sha256(f"{BASE}#{number}".encode()).hexdigest()
@@ -85,14 +104,19 @@ def next_round(number):
     return name
 
 
+def _assessment_key(kind, ticket, *details):
+    state = [os.environ.get("GITHUB_SHA"), BASE, ticket["number"], ticket["head"], *details]
+    if ticket.get("reassess"):
+        kind = "reassess-" + kind
+    return f"steward-contributor-{kind}-" + hashlib.sha256(json.dumps(state).encode()).hexdigest()
+
+
 def defer_receipt_key(ticket):
-    state = [os.environ.get("GITHUB_SHA"), BASE, ticket["number"], ticket["head"]]
-    return "steward-contributor-defer-" + hashlib.sha256(json.dumps(state).encode()).hexdigest()
+    return _assessment_key("defer", ticket)
 
 
 def rearm_receipt_key(ticket):
-    state = [os.environ.get("GITHUB_SHA"), BASE, ticket["number"], ticket["head"]]
-    return "steward-contributor-rearm-" + hashlib.sha256(json.dumps(state).encode()).hexdigest()
+    return _assessment_key("rearm", ticket)
 
 
 def _notify_defer(on_defer, ticket, first_seen):
@@ -101,8 +125,7 @@ def _notify_defer(on_defer, ticket, first_seen):
 
 
 def eval_receipt_key(ticket):
-    state = [os.environ.get("GITHUB_SHA"), BASE, ticket["number"], ticket["head"], ticket["base_ref"]]
-    return "steward-contributor-eval-" + hashlib.sha256(json.dumps(state).encode()).hexdigest()
+    return _assessment_key("eval", ticket, ticket["base_ref"])
 
 
 def issues_digest(issues):
@@ -110,9 +133,7 @@ def issues_digest(issues):
 
 
 def _verdict_receipt_key(kind, ticket):
-    state = [os.environ.get("GITHUB_SHA"), BASE, ticket["number"], ticket["head"], ticket["base"],
-             ticket["base_ref"], ticket["discussion"], ticket["issues"]]
-    return f"steward-contributor-{kind}-" + hashlib.sha256(json.dumps(state).encode()).hexdigest()
+    return _assessment_key(kind, ticket, ticket["base"], ticket["base_ref"], ticket["discussion"], ticket["issues"])
 
 
 def clean_receipt_key(ticket):
@@ -169,7 +190,7 @@ def review_history(comments, reviews, inline, threads):
 def needs_review(api, ticket, new_diff, *, review_completed=False, on_defer=None):
     number = ticket["number"]
     reviews = api.list(f"pulls/{number}/reviews?per_page=100")
-    if was_sent(reviews, receipt(ticket)):
+    if not review_due(reviews, ticket):
         return False
     comments = api.list(f"issues/{number}/comments?per_page=100")
     first_seen = defer_started_at(ticket)
@@ -202,18 +223,20 @@ def needs_review(api, ticket, new_diff, *, review_completed=False, on_defer=None
     return True
 
 
-def live_pr(api, number, head):
+def live_pr(api, number, head, *, reassess=False):
     pr = api.get(f"pulls/{number}")
     ticket = destination(pr, contributors=True)
     if not ticket or pr["user"]["login"] == AUTHOR or ticket["number"] != number or ticket["head"] != head:
         return None
+    if reassess:
+        ticket["reassess"] = True
     return pr, ticket
 
 
 def context(api, ticket):
     number = ticket["number"]
     reviews = api.list(f"pulls/{number}/reviews?per_page=100")
-    if was_sent(reviews, receipt(ticket)):
+    if not review_due(reviews, ticket):
         return None
     state, threads = review_state(api, ticket)
     if not state or state["isDraft"]:
@@ -243,8 +266,8 @@ def linked_issues(api, number):
         cursor = issues["pageInfo"]["endCursor"]
 
 
-def prepare(api, number, head, folder, *, on_defer=None):
-    current = live_pr(api, number, head)
+def prepare(api, number, head, folder, *, on_defer=None, reassess=False):
+    current = live_pr(api, number, head, reassess=reassess)
     if not current:
         return False
     pr, ticket = current
@@ -294,11 +317,13 @@ def prepare(api, number, head, folder, *, on_defer=None):
     return "assess"
 
 
-def publish(api, number, head, folder, *, emit=None, on_defer=None):
+def publish(api, number, head, folder, *, emit=None, on_defer=None, reassess=False):
     """Return False when a concurrent update requires a fresh assessment."""
     expected = json.loads((folder / "ticket.json").read_text())
     plan = json.loads((folder / "plan.json").read_text())
-    current = live_pr(api, number, head)
+    if expected.get("reassess", False) != reassess:
+        raise ValueError("Contributor review mode changed during assessment")
+    current = live_pr(api, number, head, reassess=reassess)
     if not current:
         return True
     pr, ticket = current
@@ -346,11 +371,13 @@ def publish(api, number, head, folder, *, emit=None, on_defer=None):
                 _notify_defer(on_defer, ticket, first_seen)
             return True
         body = "Ready for a maintainer's final review.\n\n" + body
-    fresh = live_pr(api, number, head)
+    fresh = live_pr(api, number, head, reassess=reassess)
     if not fresh or fresh[1] != ticket or any(fresh[0][k] != pr[k] for k in ("title", "body")):
         print("PR changed right before contributor publication; retrying.")
         return False
     footer = f"_AI review by PR Steward at `{head[:10]}`._\n\n{receipt(ticket)}"
+    if reassess:
+        footer += "\n" + reassessment_receipt(ticket)
     payload = {"event": "COMMENT", "commit_id": head, "body": f"{body}\n\n{footer}"}
     if inline:
         payload["comments"] = inline

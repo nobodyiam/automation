@@ -1094,6 +1094,70 @@ class ContributorReview(unittest.TestCase):
         self.assertIsNone(events.identify(self.api, run))
         self.assertIsNone(events.identify(self.api, dict(run, head_sha=BASE_SHA), contributors=True))
 
+    def test_manual_reassessment_requires_a_verified_review_and_publishes_once(self):
+        env = {"CONTROLLER_DEFAULT_BRANCH": "main", "GITHUB_REF": "refs/heads/main",
+               "RECHECK_PR": "7", "RECHECK_HEAD": HEAD, "RECHECK_DELAY_SECONDS": "0",
+               "RECHECK_REASSESS": "true"}
+        with patch.dict(os.environ, env), patch.object(steward, "dispatch") as dispatch:
+            steward.run_recheck()
+        pointer = dispatch.call_args.args[0]["webhook"]
+        run = {"webhook": project.parse_webhook(json.dumps(pointer))}
+        ticket = events.identify(self.api, run, contributors=True)[1]
+        self.assertTrue(ticket["reassess"])
+        regular = events.destination(self.api.pr, contributors=True)
+        self.assertNotEqual(contributor.eval_receipt_key(regular), contributor.eval_receipt_key(ticket))
+        previous = {"id": 42, "state": "COMMENTED", "body": "Fix the alias.\n" + contributor.receipt(regular),
+                    "user": {"type": "User", "login": "guest"}}
+        self.api.reviews.append(previous)
+        self.assertFalse(contributor.needs_review(self.api, ticket, True))
+        self.assertFalse(contributor.prepare(self.api, 7, HEAD, self.folder, reassess=True))
+
+        previous["user"] = {"type": "Bot", "login": WRITER}
+        self.assertFalse(contributor.needs_review(self.api, regular, True))
+        steward.route(self.api, run, False)
+        self.assertIn("review_head=" + HEAD, (self.folder / "output").read_text())
+        with patch.object(contributor, "next_round", return_value=None) as limit, patch.object(steward, "output") as emit:
+            steward.prepare_contributor(self.api, 7, HEAD, self.folder, reassess=True, on_defer=None)
+            limit.assert_called_once_with(7)
+            emit.assert_not_called()
+
+        self.assertEqual("assess", contributor.prepare(self.api, 7, HEAD, self.folder, reassess=True))
+        plan = {"verdict": "already_reported", "text": "", "findings": [],
+                "previous": [{"source": "pullrequestreview-42", "severity": "P2", "status": "blocking",
+                              "text": "The alias is still missing in docs/guide.md:3."}]}
+        steward.save(self.folder / "plan.json", plan)
+        with self.assertRaises(ValueError):
+            contributor.publish(self.api, 7, HEAD, self.folder)
+        self.assertTrue(contributor.publish(self.api, 7, HEAD, self.folder, reassess=True))
+        (_, payload), = self.api.writes
+        self.assertEqual(("COMMENT", HEAD), (payload["event"], payload["commit_id"]))
+        self.assertNotIn("comments", payload)
+        self.assertIn(contributor.receipt(regular), payload["body"])
+        self.assertIn(contributor.reassessment_receipt(ticket), payload["body"])
+        self.api.reviews.append(dict(previous, id=43, body=payload["body"]))
+        with patch.dict(os.environ, GITHUB_SHA=BASE_SHA):
+            self.assertFalse(contributor.needs_review(self.api, regular, True))
+            self.assertFalse(contributor.needs_review(self.api, ticket, True))
+            self.assertFalse(contributor.prepare(self.api, 7, HEAD, self.folder, reassess=True))
+            self.assertTrue(contributor.publish(self.api, 7, HEAD, self.folder, reassess=True))
+        self.assertEqual(1, len(self.api.writes))
+
+    def test_reassessment_is_limited_to_explicit_rechecks_on_a_live_contributor_head(self):
+        pointer = dict(self.run["webhook"], delivery="be9a96e9-aab2-4ea8-b107-8eada8e52db9",
+                       recheck=True, reassess=True)
+        for change in ({"recheck": False}, {"reassess": "true"}, {"event": "pull_request_review_thread"}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                project.parse_webhook(json.dumps(dict(pointer, **change)))
+        run = {"webhook": pointer}
+        self.assertIsNone(events.identify(GitHubFixture(), run, contributors=True))
+        with patch.dict(self.api.pr["head"], sha=BASE_SHA):
+            self.assertIsNone(events.identify(self.api, run, contributors=True))
+        ticket = events.identify(self.api, run, contributors=True)[1]
+        with patch.dict(os.environ, CONTROLLER_ACTIONS_TOKEN="test", CONTROLLER_DEFAULT_BRANCH="main"), \
+             patch.object(steward, "GitHub") as client:
+            steward.schedule_recheck(ticket, folder=self.folder)
+            self.assertEqual("true", client.return_value.post.call_args.args[1]["inputs"]["reassess"])
+
     def test_posts_one_comment_review_pinned_to_head_even_on_failing_ci(self):
         self.checks.return_value = False
         self.prepare()

@@ -62,7 +62,7 @@ def parse_webhook(raw):
     }
     optional_flags = {
         "issue_comment": {"review_completed"},
-        "pull_request": {"recheck"},
+        "pull_request": {"recheck", "reassess"},
     }
     if not isinstance(event, dict) or not isinstance(event.get("event"), str):
         raise ValueError("Invalid webhook pointer")
@@ -86,6 +86,8 @@ def parse_webhook(raw):
     for key in allowed_flags & event.keys():
         if type(event[key]) is not bool:
             raise ValueError(f"Invalid webhook field: {key}")
+    if event.get("reassess") and not event.get("recheck"):
+        raise ValueError("Only an explicit PR recheck can request a reassessment")
     return event
 
 

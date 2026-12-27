@@ -7,8 +7,8 @@ Personal GitHub development workflows and their project configurations.
 PR Steward receives review and CI events from registered repositories. It checks the upstream PR, assesses the feedback, and publishes a verified fix to the original feature branch in the contributor's fork. It can also answer a question in its thread, stay silent on obsolete feedback, or ask for a maintainer's decision or final review.
 
 For Apollo server and Java SDK PRs opened by other authors, Steward independently
-reviews each new head. It submits at most one advisory GitHub `COMMENT` review
-per head and base branch. A human retains approval and merge authority.
+reviews each new head. It automatically submits at most one advisory GitHub
+`COMMENT` review per head and base branch. A human retains approval and merge authority.
 
 Each review summarizes new, outstanding, addressed and obsolete findings. Steward
 rechecks its earlier findings against the current code, including outdated or
@@ -110,3 +110,12 @@ The Actions title includes the webhook delivery ID or original run ID and the re
 For a receipt check, dispatch `pr-steward.yml` with the upstream repository name and a real completed source run ID. `select` records receipt. For an enabled project, `route` verifies the original event and the worker rechecks the PR before acting. `assess` and `publish` run only when the event qualifies. When rotating credentials, set the replacements, verify dispatch, App authentication and fork push access, then revoke the replaced credentials at their issuers.
 
 Run `python3 -m unittest discover -s automations/pr-steward -v` to test project selection, event handling and publication.
+
+### Reassessing a contributor PR
+
+To try a new reviewer version on an already reviewed commit, run **PR Steward Recheck**
+on the default branch with the upstream repository, PR number and full current head
+SHA. Select `reassess` and set `delay_seconds` to `0` for an immediate run. This
+allows one additional advisory review per head and base branch. It counts toward
+the same PR round limit. The original review stays in the discussion. Ordinary
+rechecks and duplicate deliveries cannot trigger another publication.

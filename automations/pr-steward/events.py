@@ -167,6 +167,10 @@ def identify_webhook(api, event, contributors):
     if kind in {"pull_request", "pull_request_review_thread"}:
         if pr["draft"] or ticket["head"] != event["sha"]:
             return None
+        if event.get("reassess"):
+            if pr["user"]["login"] == AUTHOR:
+                return None
+            ticket["reassess"] = True
         return pr, ticket, {"kind": "status", "id": f"ready-for-review-{ticket['head']}"}
     actor = {"id": event["sender"], "node_id": event["sender_node"]}
     feedback = review_event(api, {"event": kind, "actor": actor}, pr, object_id)
