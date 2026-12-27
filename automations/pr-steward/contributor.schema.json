@@ -1,6 +1,12 @@
 {
   "type": "object",
   "additionalProperties": false,
+  "$defs": {
+    "impact_basis": {
+      "type": ["string", "null"],
+      "enum": ["consumer", "contract", "direct_failure", "unverified_compatibility", null]
+    }
+  },
   "properties": {
     "verdict": {"type": "string", "enum": ["findings", "already_reported", "clean", "incomplete"]},
     "text": {"type": "string"},
@@ -10,6 +16,7 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "impact_basis": {"$ref": "#/$defs/impact_basis"},
           "severity": {"type": "string", "enum": ["P1", "P2", "P3"]},
           "status": {"type": "string", "enum": ["blocking", "non_blocking", "needs_judgment"]},
           "path": {"type": "string"},
@@ -17,7 +24,7 @@
           "side": {"type": "string", "enum": ["RIGHT", "LEFT"]},
           "text": {"type": "string"}
         },
-        "required": ["severity", "status", "path", "line", "side", "text"]
+        "required": ["impact_basis", "severity", "status", "path", "line", "side", "text"]
       }
     },
     "previous": {
@@ -27,11 +34,12 @@
         "additionalProperties": false,
         "properties": {
           "source": {"type": "string"},
+          "impact_basis": {"$ref": "#/$defs/impact_basis"},
           "status": {"type": "string", "enum": ["blocking", "non_blocking", "needs_judgment", "addressed", "obsolete", "context"]},
           "severity": {"type": ["string", "null"], "enum": ["P1", "P2", "P3", null]},
           "text": {"type": "string"}
         },
-        "required": ["source", "status", "severity", "text"]
+        "required": ["source", "impact_basis", "status", "severity", "text"]
       }
     }
   },

@@ -11,6 +11,7 @@ from review import MAX_RESPONSE_LENGTH, safe_text
 FINDING = "<!-- steward-finding -->"
 SUMMARY_END = "<!-- steward-review:v1 -->"
 ACTIVE = {"blocking": "Blocking", "non_blocking": "Non-blocking", "needs_judgment": "Needs judgment"}
+LOCATION = re.compile(r"([\w./-]+)(?::|#L)([1-9]\d*)")
 
 
 def previous_sources(threads, discussion):
@@ -20,7 +21,9 @@ def previous_sources(threads, discussion):
         if not item.get("steward"):
             continue
         if "resolved" in item:
-            sources[f"discussion_r{item['id']}"] = {"thread": item["id"]}
+            sources[f"discussion_r{item['id']}"] = {
+                "thread": item["id"], "path": item["path"], "line": item.get("line"),
+            }
         elif item.get("state"):
             key = f"pullrequestreview-{item['id']}"
             body, version, _ = item["body"].partition(SUMMARY_END)
@@ -33,13 +36,44 @@ def previous_sources(threads, discussion):
     return sources
 
 
-def active_label(item):
+def has_impact_reference(item, source):
+    """Check the citation. The reviewer verifies what the cited code actually does."""
+    basis = item.get("impact_basis")
+    refs = LOCATION.findall(item["text"])
+    if basis == "direct_failure":
+        # A new inline finding can point directly to the failure. An old thread
+        # may have moved, so its original coordinates cannot establish impact.
+        anchored = source is None and item.get("path") and type(item.get("line")) is int and item["line"] > 0
+        return bool(refs or anchored)
+    if basis == "contract":
+        return bool(refs)
+    if basis == "consumer":
+        # Repeating the producer's location doesn't identify a downstream caller.
+        anchor = source or item
+        path, line = anchor.get("path") or "", anchor.get("line")
+        return any(str(line) != number or not (path == ref or path.endswith("/" + ref))
+                   for ref, number in refs)
+    return False
+
+
+def calibrate(item, source=None):
+    """Apply one policy before rendering, sorting or counting any active finding."""
     severity, status = item.get("severity"), item.get("status")
     if (severity not in ("P1", "P2", "P3") or status not in ACTIVE
             or severity == "P1" and status == "non_blocking"
             or severity == "P3" and status != "non_blocking"):
         raise ValueError("Invalid finding severity or status")
-    return f"**{severity} · {ACTIVE[status]}**"
+    text = safe_text(item)
+    basis = item.get("impact_basis")
+    if basis == "unverified_compatibility":
+        if status == "needs_judgment":
+            severity = "P2"
+        else:
+            severity, status = "P3", "non_blocking"
+    elif severity == "P1" and not has_impact_reference(item, source):
+        # Keep the concern visible without counting an unsupported blocker.
+        severity, status = "P2", "needs_judgment"
+    return dict(item, severity=severity, status=status, text=text, label=f"**{severity} · {ACTIVE[status]}**")
 
 
 def reconcile(plan, sources):
@@ -52,7 +86,7 @@ def reconcile(plan, sources):
     for item in previous:
         status = item["status"]
         if status in ACTIVE:
-            active.append(dict(item, label=active_label(item), text=safe_text(item)))
+            active.append(calibrate(item, sources[item["source"]]))
             continue
         if item.get("severity") is not None:
             raise ValueError("Inactive findings cannot have a severity")
@@ -61,7 +95,7 @@ def reconcile(plan, sources):
         if status not in ("addressed", "obsolete"):
             raise ValueError("Invalid previous finding status")
         text = safe_text(item)
-        if status == "addressed" and not re.search(r"\S+(?::|#L)[1-9]\d*", text):
+        if status == "addressed" and not LOCATION.search(text):
             raise ValueError("Addressed findings require a current path and line")
         closed.append(dict(item, label=status.capitalize(), text=text))
     if active and plan["verdict"] == "clean":
@@ -125,6 +159,7 @@ def review_content(number, plan, files, sources):
     active, closed = reconcile(plan, sources)
     if verdict == "already_reported" and not active:
         return None
+    findings = [calibrate(item) for item in findings]
     context = safe_text(plan) if plan["text"].strip() else ""
 
     paths = {finding["path"] for finding in findings}
@@ -136,9 +171,8 @@ def review_content(number, plan, files, sources):
     texts = [context] if context else []
     texts.extend(item["text"] for item in [*active, *closed])
     for finding in findings:
-        text = safe_text(finding)
+        text, label = finding["text"], finding["label"]
         texts.append(text)
-        label = active_label(finding)
         path, line, side = finding["path"], finding["line"], finding["side"]
         valid_line = type(line) is int and line > 0
         if valid_line and (side, line) in locations.get(path, ()):

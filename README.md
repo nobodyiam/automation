@@ -17,9 +17,17 @@ links back to those findings. Only new issues get inline comments, including on
 deletions and visible context. General findings and unverified diff locations stay
 in the summary. When only other reviewers' findings remain, Steward stays silent.
 
-The publisher labels active findings P1 (critical regressions or security risks),
-P2 (significant correctness risks) or P3 (minor improvements) and shows whether
-each blocks merge. It computes one recommendation across all active findings.
+Steward reassesses severity at each head. P1 requires evidence of severe impact,
+such as a startup failure or newly exposed private data. For downstream
+compatibility claims, the reviewer must identify the caller that breaks or
+the specific guarantee the change violates. P2 covers significant correctness
+risks and P3 covers minor improvements. A hypothetical client rejecting a new
+JSON field is a non-blocking P3 note. A material question about supported
+behavior can be P2 and request maintainer judgment.
+
+The publisher checks the evidence category and citation for new and previous
+findings before computing one recommendation. A P1 claim missing that support
+is shown as P2 for maintainer judgment and does not count as a blocker.
 
 | Recommendation | Meaning |
 | --- | --- |

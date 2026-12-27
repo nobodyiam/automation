@@ -181,7 +181,7 @@ def review_history(comments, reviews, inline, threads):
         else:
             discussion.append({
                 "steward": True, "id": item["id"], "resolved": True, "path": item["path"],
-                "original_line": item.get("original_line"), "side": item.get("side"),
+                "line": item.get("line"), "original_line": item.get("original_line"), "side": item.get("side"),
                 "body": item["body"][:MAX_RESPONSE_LENGTH],
             })
     return discussion

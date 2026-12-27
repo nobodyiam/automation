@@ -1048,8 +1048,9 @@ class ContributorRounds(unittest.TestCase):
             inspect.assert_called_with(self.client.return_value, 1, 2)
 
 
-def new_finding(path, line, side, text, *, severity="P2", status="blocking"):
-    return {"path": path, "line": line, "side": side, "text": text, "severity": severity, "status": status}
+def new_finding(path, line, side, text, *, severity="P2", status="blocking", impact_basis=None):
+    return {"path": path, "line": line, "side": side, "text": text, "severity": severity,
+            "status": status, "impact_basis": impact_basis}
 
 
 class ContributorReview(unittest.TestCase):
@@ -1410,7 +1411,7 @@ class ContributorReview(unittest.TestCase):
             {"source": "pullrequestreview-31", "severity": None, "status": "context", "text": ""},
             {"source": "pullrequestreview-32", "severity": "P2", "status": "blocking",
              "text": "application.yml:68 still overrides the group order."},
-            {"source": "discussion_r21", "severity": "P1", "status": "blocking",
+            {"source": "discussion_r21", "severity": "P1", "status": "blocking", "impact_basis": "direct_failure",
              "text": "Auth.java:110 still exposes diagnostics."},
         ]
         self.api.files = [{"filename": "docs", "patch": "@@ -0,0 +1 @@\n+added"}]
@@ -1427,6 +1428,89 @@ class ContributorReview(unittest.TestCase):
         self.assertIn("HttpTest.java:81", body)
         self.assertEqual("COMMENT", payload["event"])
         self.assertEqual(["**P3 · Non-blocking** Note the extra field."], [c["body"] for c in payload["comments"]])
+
+    def test_hypothetical_consumers_cannot_make_an_additive_change_blocking(self):
+        self.prepare()
+        self.api.files = [{"filename": "application.yml", "patch": "@@ -64 +64,2 @@\n health:\n+  groups:"}]
+        finding = new_finding("application.yml", 65, "RIGHT",
+                              "A strict client might reject the extra groups field. Document the response.",
+                              severity="P1", impact_basis="unverified_compatibility")
+        self.publish("findings", findings=[finding])
+        (_, payload), = self.api.writes
+        self.assertIn("No blocking findings", payload["body"])
+        self.assertIn("0 blocking · 1 new", payload["body"])
+        self.assertNotIn("Ready for", payload["body"])
+        self.assertEqual("**P3 · Non-blocking** " + finding["text"], payload["comments"][0]["body"])
+        self.checks.assert_not_called()
+
+    def test_recalibrates_prior_p1_before_sorting_and_counting(self):
+        bot = {"type": "Bot", "login": WRITER}
+        self.api.item.update(user=bot, body="**P1 · Blocking** Exact-match probes could break.")
+        self.api.review_comments.append(dict(inline(), id=22, user=bot, body="Name collision at startup."))
+        self.prepare()
+        previous = [
+            {"source": "discussion_r21", "severity": "P1", "status": "blocking",
+             "impact_basis": "unverified_compatibility", "text": "application.yml:65 adds groups to the response."},
+            {"source": "discussion_r22", "severity": "P1", "status": "blocking",
+             "impact_basis": "direct_failure", "text": "application.yml:65 prevents startup with a strict contributor."},
+        ]
+        self.publish("already_reported", previous=previous)
+        (_, payload), = self.api.writes
+        body = payload["body"]
+        self.assertIn("Changes recommended", body)
+        self.assertIn("1 blocking · 0 new · 2 carried over", body)
+        self.assertLess(body.index("P1 · Blocking"), body.index("P3 · Non-blocking"))
+        self.assertLess(body.index("#discussion_r22"), body.index("#discussion_r21"))
+        self.assertNotIn("comments", payload)
+
+    def test_unsupported_p1_requires_judgment_without_counting_a_blocker(self):
+        self.prepare()
+        for basis, text, status in (
+                (None, "The producer at application.yml:65 changes.", "blocking"),
+                ("consumer", "A client might reject the response.", "blocking"),
+                ("consumer", "application.yml:65 adds groups.", "blocking"),
+                ("contract", "Clients assume the old shape.", "blocking"),
+                ("unverified_compatibility", "Must the response have exactly one field?", "needs_judgment")):
+            with self.subTest(basis=basis, text=text):
+                finding = new_finding("src/application.yml", 65, "RIGHT", text,
+                                      severity="P1", status=status, impact_basis=basis)
+                self.publish("findings", findings=[finding])
+                body = self.api.writes.pop()[1]["body"]
+                self.assertIn("P2 · Needs judgment", body)
+                self.assertIn("0 blocking", body)
+                self.assertIn("Needs maintainer judgment", body)
+                self.assertNotIn("P1", body)
+
+    def test_prior_consumer_claim_needs_a_reference_beyond_the_original_change(self):
+        self.api.item.update(user={"type": "Bot", "login": WRITER}, path="src/application.yml", line=65)
+        self.prepare()
+        prior = {"source": "discussion_r21", "severity": "P1", "status": "blocking", "impact_basis": "consumer",
+                 "text": "application.yml:65 adds groups to the health response."}
+        self.publish("already_reported", previous=[prior])
+        body = self.api.writes.pop()[1]["body"]
+        self.assertIn("P2 · Needs judgment", body)
+        self.assertIn("0 blocking", body)
+
+        prior["text"] += " Probe.java:44 rejects unknown fields and marks all instances down."
+        self.publish("already_reported", previous=[prior])
+        body = self.api.writes.pop()[1]["body"]
+        self.assertIn("P1 · Blocking", body)
+        self.assertIn("1 blocking", body)
+
+    def test_concrete_caller_contract_and_direct_failure_can_still_block_as_p1(self):
+        self.prepare()
+        findings = [
+            new_finding("src/application.yml", 65, "RIGHT", "Probe.java:44 rejects any additional property.",
+                        severity="P1", impact_basis="consumer"),
+            new_finding("", 0, "RIGHT", "schema.json#L27 forbids additional properties on the public response.",
+                        severity="P1", impact_basis="contract"),
+            new_finding("Auth.java", 106, "RIGHT", "The new rule exposes private diagnostics without login.",
+                        severity="P1", impact_basis="direct_failure"),
+        ]
+        self.publish("findings", findings=findings)
+        body = self.api.writes[0][1]["body"]
+        self.assertIn("3 blocking · 3 new", body)
+        self.assertEqual(3, body.count("P1 · Blocking"))
 
     def test_summary_findings_survive_repeated_rounds_without_counting_recaps(self):
         self.prepare()

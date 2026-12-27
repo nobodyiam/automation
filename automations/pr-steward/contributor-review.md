@@ -32,21 +32,58 @@ establish that the failure is gone.
   other findings use `context`, null severity and empty text. This status is
   reserved for legacy reviews. Never count a cumulative summary as another issue.
 
-## New findings and severity
+## Identify new findings
 
 Compare each candidate's failing scenario, impact and requested behavior with
 all conversation comments, standalone reviews (including CHANGES_REQUESTED) and
 threads. Skip duplicates in `findings` even if you have a better line or example.
 A distinct failure mode or uncovered entry point is a new finding.
 
-Assign each new or still active finding a severity and a status.
-- P1 covers breaking changes, silent regressions, leaks, data loss and security risks.
-- P2 covers significant correctness, concurrency or runtime risks.
-- P3 covers minor maintainability, logging or polish. Keep style non-blocking.
+## Calibrate impact at the current head
+
+Apply the same evidence standard to new findings and active `previous` entries.
+Reassess each from scratch, including items previously labeled P1. A prior label,
+the number of reviews and the changed line alone cannot establish downstream harm.
+State who is affected, the triggering condition and the concrete consequence.
+
+Set `impact_basis` to the strongest evidence you verified.
+
+- `consumer` requires a real caller, parser or integration that fails. Cite its
+  `path:line` in the text, separate from the producer's changed line, and
+  explain how it handles the changed behavior.
+- `contract` requires a documented guarantee, public API signature, schema or
+  contract test that the change violates. Cite the relevant `path:line` in the
+  text. An example response or a general compatibility claim cannot establish
+  that extra fields are forbidden.
+- `direct_failure` requires a reachable failure under a supported configuration
+  that follows from the code without guessing how another client behaves.
+  Explain the before/after effect. Cite the failure site in the text or use the
+  new finding's exact diff location. Startup failure on a name collision or
+  newly anonymous access to protected data can qualify without a production report.
+- `unverified_compatibility` applies when a break depends on an assumed consumer
+  or an unconfirmed contract. Use conditional language and keep it non-blocking.
+  For example, a new JSON field and a hypothetical exact-match parser warrant
+  at most a P3 compatibility note. A real parser rejecting the field or an
+  explicit closed schema changes that assessment. Search callers, tests and
+  contracts before deciding. Never treat a producer location as consumer evidence.
+- Use null for inactive entries and other findings below P1.
+
+Assign severity and status only after weighing that evidence.
+
+- P1 requires a demonstrated severe consequence such as a breaking public API,
+  silent behavioral regression, data loss, outage or security exposure. Only
+  `consumer`, `contract` and `direct_failure` can support P1.
+- P2 covers significant correctness, concurrency or runtime risks. A material
+  compatibility uncertainty may warrant P2 and `needs_judgment` when a specific
+  support decision is needed. Unverified compatibility alone never blocks merge.
+- P3 covers minor compatibility notes, maintainability, logging or polish.
+  Skip purely speculative new findings without an actionable recommendation.
 - Use `blocking` for a concrete issue that should be fixed before merge,
   `non_blocking` for optional improvements, or `needs_judgment` for a specific
   decision only a maintainer can make. State that choice in the finding.
   Confirmed P1 risks block. P3 is always non-blocking.
+
+## New finding locations
 
 Give each new issue its own `findings` entry with a failing scenario, impact and
 practical correction. Prefer a changed line. Give the exact repository-relative
